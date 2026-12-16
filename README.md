@@ -1,5 +1,6 @@
-<<<<<<< HEAD
 # Super Agent 最小可运行闭环（FastAPI + super-agent-sdk + SSE + Vue 3）
+
+> **项目定位**（来自仓库 `Super-agent_cordis` 简介）：基于 dsh 架构的**校园多模态智能体**——以 Super Agent 为大脑、Cordis 为插件底座，把校园服务重构为 **MCP 微服务**（查空教室、食堂推荐等），交互层采用 **Live2D** 数字人。
 
 一个**零凭证即可跑通**的 Agent 演示工程：Python 侧用真实 `super-agent-sdk` 驱动 Agent 主循环，
 把事件流转换成 SSE 推给 Vue 前端；前端手写 SSE 解析，呈现打字机文本、工具调用时间线、取消与错误。
@@ -321,7 +322,3 @@ python scripts\simulate_call.py
 > ⚠️ **不要给前端注入 `VITE_API_BASE` 指向非 8000 的端口**（比如 `http://127.0.0.1:8011`）。vite 的 proxy target（写死 8000）和前端代码里的绝对地址是**两套东西**：两者不一致就会「页面能开、一用就 502」——请求/SSE 按绝对地址打到别处去了。真要换后端端口，就连 `frontend/vite.config.ts` 的 target 一起改。
 
 > ⚠️ **在本宿主里，用 `Start-Process` 起的后端会被回收**（实测：起来后几秒 8000 就变 `000`）。要常驻就用**后台作业**（DSH 的 `run_in_background`）或前台终端跑；判断"它还在不在"永远用 `curl /health` 或 `netstat`，不要只看进程列表。
-=======
-# Super-agent_cordis
-基于 dsh 架构的校园多模态智能体 面对商用AI助手“不懂校园、API昂贵、易生幻觉”的痛点，我们打造了一款专属校园的 AI Agent。 项目以 dsh 的 Super Agent 为大脑，Cordis 为插件底座，将复杂的校园服务全部重构为 MCP 微服务（查空教室、食堂推荐等），彻底解决大模型“胡编乱造”的执行断链问题。 交互层采用 Live2D + Edge-TTS，带来极低延迟、拟人化的多模态语音陪伴体验。基于本地服务器算力部署开源大模型，实现零 API 成本的精准推理。 我们正从单一工具向“深信特色个人智能体”生态演进，真正实现 AI 在校园场景的产业落地。
->>>>>>> 471d0e0d277c06763dc9182a9c66ef587d7faacb
