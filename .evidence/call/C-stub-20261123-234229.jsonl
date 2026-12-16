@@ -1,0 +1,5 @@
+{"ts_ms": 2, "event": "step_start", "call_id": "C-stub-20261123-234229", "step_id": "intro", "attempt": 1, "max_attempts": 1, "wait_for": "none", "timeout_ms": 5000, "retry": 0, "text": "您好，这里是智能外呼中心。占用您一分钟时间。"}
+{"ts_ms": 3, "event": "step_audio_first", "call_id": "C-stub-20261123-234229", "step_id": "intro", "first_audio_ms": 1, "tts_latency_ms": 0, "index": 0, "bytes": 16044, "mime": "audio/wav", "cached": false}
+{"ts_ms": 29, "event": "hangup", "call_id": "C-stub-20261123-234229", "step_id": "intro", "during": "playback", "at_ms": 100, "detected_ms": 27, "played_ms": 214}
+{"ts_ms": 30, "event": "step_end", "call_id": "C-stub-20261123-234229", "step_id": "intro", "playback_ms": 214, "first_audio_ms": 1, "attempts": 1, "digits_collected": [], "interrupted_digit": null, "interrupted_at_ms": 214, "matched_next": null, "terminal": "hung_up"}
+{"ts_ms": 31, "event": "call_end", "call_id": "C-stub-20261123-234229", "outcome": "hung_up", "duration_ms": 29, "digits": [], "steps": ["intro"], "first_audio_ms": 1, "error": null}

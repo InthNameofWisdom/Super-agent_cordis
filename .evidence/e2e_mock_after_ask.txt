@@ -1,0 +1,163 @@
+﻿python : 2026-11-11 21:42:41,381 INFO app.main working directory pinned to C:\Users\Thinkbook16pro\Desktop\super agent
+所在位置 行:1 字符: 262
++ ... STEXITCODE; python -X utf8 scripts/verify_e2e.py --mode mock *>&1 | O ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (2026-11-11 21:4...top\super agent:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+2026-11-11 21:42:41,398 INFO app.main mock provider at http://127.0.0.1:51638/v1 models_file=C:\Users\Thinkbook16pro\De
+sktop\super agent\backend\.runtime\mock-1794404561396\models.json
+started uvicorn pid=125744 mode=mock on http://127.0.0.1:51634
+/health -> {"ok": true, "sdk_version": "0.0.39", "provider": "local"}
+  [PASS] /health ok=true
+  [PASS] /health keys == ['ok', 'provider', 'sdk_version']
+/models -> 200 [{"id":"qwen3.8-27b","name":"Qwen3.8 27B (vLLM, 262144 ctx)","provider":"local","baseUrl":"http://10.138.50.151:8000/v1","contextWindow":262144,"maxTokens":8192
+  [PASS] /models returns 200
+
+--- turn 1: 22 events ---
+  +  0.250s session   {"session_id": "s-8ebe14ad", "created": true}
+  +  0.378s delta     {"text": "（mock）"}
+  +  0.498s delta     {"text": "收到请求：列"}
+  +  0.618s delta     {"text": "出当前目录的"}
+  +  0.739s delta     {"text": "文件。我先读"}
+  +  0.859s delta     {"text": "取 docs"}
+  +  0.980s delta     {"text": "/sse-c"}
+  +  1.100s delta     {"text": "ontrac"}
+  +  1.221s delta     {"text": "t.md 看"}
+  +  1.342s delta     {"text": "一下。"}
+  +  1.717s tool_start {"id": "call_mock_1", "name": "read", "args": {"path": "docs/sse-contract.md"}}
+  +  1.717s tool_end  {"id": "call_mock_1", "name": "read", "is_error": false, "preview": "# SSE 契约（冻结，前后端共同遵守）\n\n> 本文件是前后端唯一接口真相。任
+  +  1.719s queue     {"steering": [], "follow_up": []}
+  +  1.842s delta     {"text": "（mock）"}
+  +  1.966s delta     {"text": "已读取 do"}
+  +  2.087s delta     {"text": "cs/sse"}
+  +  2.208s delta     {"text": "-contr"}
+  +  2.329s delta     {"text": "act.md"}
+  +  2.449s delta     {"text": "，本轮结束。"}
+  +  2.691s queue     {"steering": [], "follow_up": []}
+  +  2.692s queue     {"steering": [], "follow_up": []}
+  +  2.692s done      {"session_id": "s-8ebe14ad", "stop_reason": "settled"}
+  [PASS] turn 1: stream produced events
+  [PASS] turn 1: first event is session
+  [PASS] turn 1: session event carries session_id
+  [PASS] turn 1: exactly one terminal event (got 1)
+  [PASS] turn 1: last event is done|error (got done)
+  [PASS] turn 1: terminal event is the final event
+  [PASS] turn 1: stop_reason valid (settled)
+  [PASS] turn 1: nothing follows the terminal event (0 trailing)
+  [PASS] turn 1: at least one non-empty delta (15 deltas)
+  [PASS] turn 1: tool_start/tool_end present (1/1)
+  [PASS] turn 1: every tool_end id has its tool_start (orphan=[])
+  [PASS] turn 1: every tool_start is closed (unclosed=[])
+  [PASS] turn 1: tool_start ids are non-empty
+  [PASS] turn 1: tool_end preview <= 500 chars
+  [PASS] turn 1: stream body uses LF only (no CRLF)
+  [PASS] turn 1: first frame is 'event: session' + one data line
+  [PASS] turn 1: every event is one data line of unescaped JSON (bad=[])
+  [PASS] content-type is text/event-stream
+  [PASS] cache-control is no-cache
+  [PASS] x-accel-buffering is no
+  [PASS] stream status is 200
+
+--- turn 2 (same session): 21 events ---
+  +  0.004s session   {"session_id": "s-8ebe14ad", "created": false}
+  +  0.128s delta     {"text": "（mock）"}
+  +  0.249s delta     {"text": "收到请求：继"}
+  +  0.370s delta     {"text": "续。我先读取"}
+  +  0.491s delta     {"text": " docs/"}
+  +  0.612s delta     {"text": "sse-co"}
+  +  0.732s delta     {"text": "ntract"}
+  +  0.853s delta     {"text": ".md 看一"}
+  +  0.973s delta     {"text": "下。"}
+  +  1.336s tool_start {"id": "call_mock_1", "name": "read", "args": {"path": "docs/sse-contract.md"}}
+  +  1.337s tool_end  {"id": "call_mock_1", "name": "read", "is_error": false, "preview": "# SSE 契约（冻结，前后端共同遵守）\n\n> 本文件是前后端唯一接口真相。任
+  +  1.338s queue     {"steering": [], "follow_up": []}
+  +  1.461s delta     {"text": "（mock）"}
+  +  1.581s delta     {"text": "已读取 do"}
+  +  1.702s delta     {"text": "cs/sse"}
+  +  1.823s delta     {"text": "-contr"}
+  +  1.943s delta     {"text": "act.md"}
+  +  2.064s delta     {"text": "，本轮结束。"}
+  +  2.306s queue     {"steering": [], "follow_up": []}
+  +  2.306s queue     {"steering": [], "follow_up": []}
+  +  2.307s done      {"session_id": "s-8ebe14ad", "stop_reason": "settled"}
+  [PASS] turn 2 (same session): stream produced events
+  [PASS] turn 2 (same session): first event is session
+  [PASS] turn 2 (same session): session event carries session_id
+  [PASS] turn 2 (same session): exactly one terminal event (got 1)
+  [PASS] turn 2 (same session): last event is done|error (got done)
+  [PASS] turn 2 (same session): terminal event is the final event
+  [PASS] turn 2 (same session): stop_reason valid (settled)
+  [PASS] turn 2 (same session): nothing follows the terminal event (0 trailing)
+  [PASS] turn 2 (same session): at least one non-empty delta (14 deltas)
+  [PASS] turn 2 (same session): tool_start/tool_end present (1/1)
+  [PASS] turn 2 (same session): every tool_end id has its tool_start (orphan=[])
+  [PASS] turn 2 (same session): every tool_start is closed (unclosed=[])
+  [PASS] turn 2 (same session): tool_start ids are non-empty
+  [PASS] turn 2 (same session): tool_end preview <= 500 chars
+  [PASS] turn 2 (same session): stream body uses LF only (no CRLF)
+  [PASS] turn 2 (same session): first frame is 'event: session' + one data line
+  [PASS] turn 2 (same session): every event is one data line of unescaped JSON (bad=[])
+  [PASS] turn 2 reports created=false for the reused session
+
+--- concurrency ---
+  second POST while streaming -> 409 {"detail":"session busy"}
+  state while streaming -> 200 busy=True
+  [PASS] second POST while streaming returns 409 (got 409)
+  [PASS] 409 is JSON, not SSE
+  [PASS] 409 body is {"detail":"session busy"}
+  [PASS] state reports busy=true while streaming
+  abort -> 200 {"ok":true,"session_id":"s-8ebe14ad"}
+  [PASS] abort returns 200
+  [PASS] aborted stream closed
+  aborted stream: 4 events, terminal=done {'session_id': 's-8ebe14ad', 'stop_reason': 'aborted'}
+  [PASS] aborted stream has exactly one terminal event
+  [PASS] aborted stream ends with a terminal event
+  [PASS] aborted stream stop_reason=aborted
+
+--- turn 3 (after abort): 21 events ---
+  +  0.004s session   {"session_id": "s-8ebe14ad", "created": false}
+  +  0.129s delta     {"text": "（mock）"}
+  +  0.249s delta     {"text": "收到请求：恢"}
+  +  0.370s delta     {"text": "复。我先读取"}
+  +  0.491s delta     {"text": " docs/"}
+  +  0.612s delta     {"text": "sse-co"}
+  +  0.732s delta     {"text": "ntract"}
+  +  0.853s delta     {"text": ".md 看一"}
+  +  0.973s delta     {"text": "下。"}
+  +  1.336s tool_start {"id": "call_mock_1", "name": "read", "args": {"path": "docs/sse-contract.md"}}
+  +  1.336s tool_end  {"id": "call_mock_1", "name": "read", "is_error": false, "preview": "# SSE 契约（冻结，前后端共同遵守）\n\n> 本文件是前后端唯一接口真相。任
+  +  1.338s queue     {"steering": [], "follow_up": []}
+  +  1.462s delta     {"text": "（mock）"}
+  +  1.581s delta     {"text": "已读取 do"}
+  +  1.702s delta     {"text": "cs/sse"}
+  +  1.822s delta     {"text": "-contr"}
+  +  1.943s delta     {"text": "act.md"}
+  +  2.064s delta     {"text": "，本轮结束。"}
+  +  2.307s queue     {"steering": [], "follow_up": []}
+  +  2.307s queue     {"steering": [], "follow_up": []}
+  +  2.308s done      {"session_id": "s-8ebe14ad", "stop_reason": "settled"}
+  [PASS] turn 3 (after abort): stream produced events
+  [PASS] turn 3 (after abort): first event is session
+  [PASS] turn 3 (after abort): session event carries session_id
+  [PASS] turn 3 (after abort): exactly one terminal event (got 1)
+  [PASS] turn 3 (after abort): last event is done|error (got done)
+  [PASS] turn 3 (after abort): terminal event is the final event
+  [PASS] turn 3 (after abort): stop_reason valid (settled)
+  [PASS] turn 3 (after abort): nothing follows the terminal event (0 trailing)
+  [PASS] turn 3 (after abort): at least one non-empty delta (14 deltas)
+  [PASS] turn 3 (after abort): tool_start/tool_end present (1/1)
+  [PASS] turn 3 (after abort): every tool_end id has its tool_start (orphan=[])
+  [PASS] turn 3 (after abort): every tool_start is closed (unclosed=[])
+  [PASS] turn 3 (after abort): tool_start ids are non-empty
+  [PASS] turn 3 (after abort): tool_end preview <= 500 chars
+  [PASS] turn 3 (after abort): stream body uses LF only (no CRLF)
+  [PASS] turn 3 (after abort): first frame is 'event: session' + one data line
+  [PASS] turn 3 (after abort): every event is one data line of unescaped JSON (bad=[])
+  [PASS] session still usable after abort
+
+--- DELETE /agent/s-8ebe14ad -> 200; state after delete -> 404 ---
+  [PASS] DELETE closes the session
+  [PASS] state after delete is 404
+
+ALL CHECKS PASSED

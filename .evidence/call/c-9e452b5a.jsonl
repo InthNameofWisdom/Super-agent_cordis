@@ -1,0 +1,20 @@
+{"ts_ms": 1, "event": "call_start", "call_id": "c-9e452b5a", "to": "+8613800000000", "script_id": "confirm-appointment", "brief_hash": "sha256:2c08f899e62897dafc39c4a1a04f5ee10da20683e07b46568dd7e6e07e271ccc", "mode": "outbound", "auto_script": true, "opening_text": "您好，这里是智能外呼中心。确认明天上午的上门时间", "playback_speed": 8.0}
+{"ts_ms": 1, "event": "step_start", "call_id": "c-9e452b5a", "step_id": "greet", "attempt": 1, "max_attempts": 1, "wait_for": "none", "timeout_ms": 5000, "retry": 0, "text": "您好，这里是智能外呼中心。确认明天上午的上门时间"}
+{"ts_ms": 2, "event": "step_audio_first", "call_id": "c-9e452b5a", "step_id": "greet", "first_audio_ms": 1, "tts_latency_ms": 0, "index": 0, "bytes": 16044, "mime": "audio/wav", "cached": false}
+{"ts_ms": 157, "event": "step_end", "call_id": "c-9e452b5a", "step_id": "greet", "playback_ms": 1000, "first_audio_ms": 1, "attempts": 1, "digits_collected": [], "interrupted_digit": null, "interrupted_at_ms": null, "matched_next": null, "terminal": null}
+{"ts_ms": 157, "event": "step_start", "call_id": "c-9e452b5a", "step_id": "menu", "attempt": 1, "max_attempts": 2, "wait_for": "dtmf", "timeout_ms": 1500, "retry": 1, "text": "按 1 确认明天上午 10 点上门，按 2 改为其他时间。"}
+{"ts_ms": 157, "event": "step_audio_first", "call_id": "c-9e452b5a", "step_id": "menu", "first_audio_ms": 0, "tts_latency_ms": 0, "index": 0, "bytes": 16044, "mime": "audio/wav", "cached": false}
+{"ts_ms": 188, "event": "dtmf", "call_id": "c-9e452b5a", "step_id": "menu", "digit": "1", "interrupted": true, "during": "playback", "at_ms": 245, "detected_ms": 31, "attempt": 1, "max_attempts": 2, "matched": "confirm"}
+{"ts_ms": 189, "event": "step_end", "call_id": "c-9e452b5a", "step_id": "menu", "playback_ms": 245, "first_audio_ms": 0, "attempts": 1, "digits_collected": ["1"], "interrupted_digit": "1", "interrupted_at_ms": 245, "matched_next": "confirm", "terminal": null}
+{"ts_ms": 189, "event": "step_start", "call_id": "c-9e452b5a", "step_id": "confirm", "attempt": 1, "max_attempts": 1, "wait_for": "none", "timeout_ms": 5000, "retry": 0, "text": "好的，已为您确认明天上午 10 点上门，稍后会发短信给您。"}
+{"ts_ms": 189, "event": "step_audio_first", "call_id": "c-9e452b5a", "step_id": "confirm", "first_audio_ms": 1, "tts_latency_ms": 0, "index": 0, "bytes": 16044, "mime": "audio/wav", "cached": false}
+{"ts_ms": 266, "event": "step_end", "call_id": "c-9e452b5a", "step_id": "confirm", "playback_ms": 500, "first_audio_ms": 1, "attempts": 1, "digits_collected": [], "interrupted_digit": null, "interrupted_at_ms": null, "matched_next": null, "terminal": null}
+{"ts_ms": 267, "event": "call_end", "call_id": "c-9e452b5a", "outcome": "completed", "duration_ms": 266, "digits": ["1"], "steps": ["greet", "menu", "confirm"], "first_audio_ms": 1, "error": null}
+{"ts_ms": 267, "event": "segment_end", "call_id": "c-9e452b5a", "outcome": "completed", "steps": ["greet", "menu", "confirm"], "digits": ["1"], "duration_ms": 266, "error": null}
+{"ts_ms": 267, "event": "awaiting", "call_id": "c-9e452b5a", "steps_done": 3, "transcript_tail": 1}
+{"ts_ms": 1604, "event": "turn_queued", "call_id": "c-9e452b5a", "role": "assistant", "text": "您好，这里是智能外呼助手，刚才的确认已经帮您记下了。", "queue_depth": 1}
+{"ts_ms": 1671, "event": "turn_end", "call_id": "c-9e452b5a", "role": "assistant", "text": "您好，这里是智能外呼助手，刚才的确认已经帮您记下了。", "step_id": "turn01", "outcome": "completed", "playback_ms": 500, "digits": [], "error": null}
+{"ts_ms": 1672, "event": "turn_queued", "call_id": "c-9e452b5a", "role": "assistant", "text": "插播：本条为演练音频。", "queue_depth": 1, "wait": false}
+{"ts_ms": 1750, "event": "turn_end", "call_id": "c-9e452b5a", "role": "assistant", "text": "插播：本条为演练音频。", "step_id": "turn02", "outcome": "completed", "playback_ms": 500, "digits": [], "error": null}
+{"ts_ms": 1828, "event": "turn_end", "call_id": "c-9e452b5a", "role": "assistant", "text": "好的，再见。", "step_id": "turn03", "outcome": "completed", "playback_ms": 500, "digits": [], "error": null}
+{"ts_ms": 1829, "event": "call_end", "call_id": "c-9e452b5a", "outcome": "completed", "duration_ms": 1829, "digits": ["1"], "steps_done": 6, "transcript_path": "C:\\Users\\Thinkbook16pro\\Desktop\\super agent\\.evidence\\call\\c-9e452b5a.jsonl", "error": null}

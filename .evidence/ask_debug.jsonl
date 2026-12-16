@@ -1,0 +1,24 @@
+{"ts": 1794404235.632, "pid": 137020, "event": "start", "cwd": "C:\\Users\\Thinkbook16pro\\Desktop\\super agent", "argv": ["backend/mcp/ask_server.py"], "backend": "http://127.0.0.1:8010", "python": "C:\\Users\\Thinkbook16pro\\AppData\\Local\\Programs\\Python\\Python314\\python.exe", "http_timeout": 900.0, "debug_log": "C:/Users/Thinkbook16pro/Desktop/super agent/.evidence/ask_debug.jsonl"}
+{"ts": 1794404235.633, "pid": 137020, "event": "recv", "method": "initialize", "id": 0}
+{"ts": 1794404235.634, "pid": 137020, "event": "recv", "method": "notifications/initialized", "id": null}
+{"ts": 1794404235.634, "pid": 137020, "event": "recv", "method": "tools/call", "id": 1}
+{"ts": 1794404235.635, "pid": 137020, "event": "tools/call", "name": "ask_user", "arguments": "{\"question\": \"需要重启应用，您希望怎么重启？\", \"header\": \"重启方式\", \"options\": [{\"label\": \"我从 IDE 重启\"}, {\"label\": \"你来停旧进程并起新实例\"}]}"}
+{"ts": 1794404235.636, "pid": 137020, "event": "ask_request", "url": "http://127.0.0.1:8010/internal/questions", "question": "需要重启应用，您希望怎么重启？", "options": 2, "timeout": 900.0}
+{"ts": 1794404288.851, "pid": 26332, "event": "start", "cwd": "C:\\Users\\Thinkbook16pro\\Desktop\\super agent", "argv": ["backend/mcp/ask_server.py"], "backend": "http://127.0.0.1:8010", "python": "C:\\Users\\Thinkbook16pro\\AppData\\Local\\Programs\\Python\\Python314\\python.exe", "http_timeout": 900.0, "debug_log": "C:/Users/Thinkbook16pro/Desktop/super agent/.evidence/ask_debug.jsonl"}
+{"ts": 1794404288.852, "pid": 26332, "event": "recv", "method": "initialize", "id": 0}
+{"ts": 1794404288.853, "pid": 26332, "event": "recv", "method": "notifications/initialized", "id": null}
+{"ts": 1794404288.853, "pid": 26332, "event": "recv", "method": "tools/call", "id": 1}
+{"ts": 1794404288.853, "pid": 26332, "event": "tools/call", "name": "ask_user", "arguments": "{\"question\": \"需要重启应用，您希望怎么重启？\", \"header\": \"重启方式\", \"options\": [{\"label\": \"我从 IDE 重启\"}, {\"label\": \"你来停旧进程并起新实例\"}]}"}
+{"ts": 1794404288.854, "pid": 26332, "event": "ask_request", "url": "http://127.0.0.1:8010/internal/questions", "question": "需要重启应用，您希望怎么重启？", "options": 2, "timeout": 900.0}
+{"ts": 1794404288.904, "pid": 26332, "event": "ask_response", "status": 200, "elapsed_ms": 50}
+{"ts": 1794404349.494, "pid": 137020, "event": "ask_response", "status": 200, "elapsed_ms": 113857}
+{"ts": 1794404373.765, "pid": 137020, "event": "recv", "method": "tools/call", "id": 2}
+{"ts": 1794404373.769, "pid": 137020, "event": "tools/call", "name": "ask_user", "arguments": "{\"question\": \"需要重启应用，您希望怎么重启？\", \"header\": \"重启方式\", \"options\": [{\"label\": \"我从 IDE 重启\"}, {\"label\": \"你来停旧进程并起新实例\"}]}"}
+{"ts": 1794404373.77, "pid": 137020, "event": "ask_request", "url": "http://127.0.0.1:8010/internal/questions", "question": "需要重启应用，您希望怎么重启？", "options": 2, "timeout": 900.0}
+{"ts": 1794404410.572, "pid": 137020, "event": "ask_response", "status": 200, "elapsed_ms": 36802}
+{"ts": 1794404423.733, "pid": 132260, "event": "start", "cwd": "C:\\Users\\Thinkbook16pro\\Desktop\\super agent", "argv": ["backend/mcp/ask_server.py"], "backend": "http://127.0.0.1:8010", "python": "C:\\Users\\Thinkbook16pro\\AppData\\Local\\Programs\\Python\\Python314\\python.exe", "http_timeout": 900.0, "debug_log": "C:/Users/Thinkbook16pro/Desktop/super agent/.evidence/ask_debug.jsonl"}
+{"ts": 1794404423.734, "pid": 132260, "event": "recv", "method": "initialize", "id": 0}
+{"ts": 1794404423.735, "pid": 132260, "event": "recv", "method": "notifications/initialized", "id": null}
+{"ts": 1794404423.735, "pid": 132260, "event": "recv", "method": "tools/call", "id": 1}
+{"ts": 1794404423.735, "pid": 132260, "event": "tools/call", "name": "ask_user", "arguments": "{\"question\": \"需要重启应用，您希望怎么重启？\", \"header\": \"重启方式\", \"options\": [{\"label\": \"我从 IDE 重启\"}, {\"label\": \"你来停旧进程并起新实例\"}]}"}
+{"ts": 1794404423.736, "pid": 132260, "event": "ask_request", "url": "http://127.0.0.1:8010/internal/questions", "question": "需要重启应用，您希望怎么重启？", "options": 2, "timeout": 900.0}

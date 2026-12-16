@@ -1,0 +1,12 @@
+# Runtime deps. Nothing here was newly installed for this task: every package
+# below was already present in the environment (verified with `python -c "import ..."`).
+fastapi>=0.141.1
+uvicorn>=0.53.0
+sse-starlette>=3.6.0
+pydantic>=2.13.5
+httpx>=0.28.1
+python-dotenv
+super-agent-sdk==0.0.39
+
+# Tests only
+pytest>=9.1.1

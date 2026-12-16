@@ -1,0 +1,61 @@
+===== (1) topbar mode switch =====
+<div data-v-76f70220="" class="ant-segmented css-dev-only-do-not-override-1p3hq3p topbar__mode" aria-label="工作模式">
+  <div class="ant-segmented-group">
+    <transition-stub appear="true" persisted="false" css="true">
+      <!---->
+    </transition-stub><label class="ant-segmented-item"><input class="ant-segmented-item-input" type="radio">
+      <div class="ant-segmented-item-label" title="">对话</div>
+    </label><label class="ant-segmented-item ant-segmented-item-selected"><input class="ant-segmented-item-input" type="radio" checked="">
+      <div class="ant-segmented-item-label" title="">执行</div>
+    </label><label class="ant-segmented-item"><input class="ant-segmented-item-input" type="radio">
+      <div class="ant-segmented-item-label" title="">外呼</div>
+    </label>
+  </div>
+</div>
+
+===== (1b) status bar =====
+模式 执行上下文 —tokens —cost —session: —
+
+===== (2) call timeline html =====
+<section data-v-26c48afa="" data-v-76f70220="" class="call block" data-open="false" data-call="c-1a2b3c4d">
+  <header data-v-26c48afa="" class="call__head"><span data-v-26c48afa="" class="ant-tag css-dev-only-do-not-override-1p3hq3p ant-tag-borderless call__state" data-open="false">通话已结束<!----></span><span data-v-26c48afa="" class="ant-typography ant-typography-secondary call__tail css-dev-only-do-not-override-1p3hq3p">尾号 3c4d<!----></span><span data-v-26c48afa="" class="ant-typography call__timer css-dev-only-do-not-override-1p3hq3p">01:05<!----></span></header>
+  <ol data-v-26c48afa="" class="call__turns">
+    <li data-v-26c48afa="" class="call__turn" data-role="assistant"><span data-v-26c48afa="" class="ant-typography ant-typography-secondary call__who css-dev-only-do-not-override-1p3hq3p">助手<!----></span>
+      <p data-v-26c48afa="" class="call__text">Hello, when will the parcel ship today?</p><audio data-v-26c48afa="" class="call__audio" controls="" preload="none" src="/voice/audio/c-1a2b3c4d/play_00.wav"></audio>
+    </li>
+    <li data-v-26c48afa="" class="call__turn" data-role="merchant"><span data-v-26c48afa="" class="ant-typography ant-typography-secondary call__who css-dev-only-do-not-override-1p3hq3p">对方<!----></span>
+      <p data-v-26c48afa="" class="call__text">Before 4pm today, tracking follows.</p>
+      <!--v-if-->
+    </li>
+    <li data-v-26c48afa="" class="call__turn" data-role="merchant"><span data-v-26c48afa="" class="ant-typography ant-typography-secondary call__who css-dev-only-do-not-override-1p3hq3p">对方<!----></span>
+      <p data-v-26c48afa="" class="call__text">Anything else?</p>
+      <!--v-if-->
+    </li>
+  </ol>
+  <footer data-v-26c48afa="" class="call__result"><span data-v-26c48afa="" class="ant-tag css-dev-only-do-not-override-1p3hq3p ant-tag-borderless call__outcome">对方挂机<!----></span><span data-v-26c48afa="" class="call__duration">时长 01:05</span><span data-v-26c48afa="" class="call__transcript">录音文本 transcript.jsonl</span></footer>
+</section>
+
+===== (2b) call timeline text =====
+通话已结束尾号 3c4d01:05助手Hello, when will the parcel ship today?对方Before 4pm today, tracking follows.对方Anything else?对方挂机时长 01:05录音文本 transcript.jsonl
+
+===== (2c) audio src =====
+/voice/audio/c-1a2b3c4d/play_00.wav
+
+===== (2d) merchant bubble label =====
+对方,对方
+
+===== (2e) assistant bubble label =====
+助手
+
+===== (2f) result card text =====
+对方挂机时长 01:05录音文本 transcript.jsonl
+
+===== (3) dial button before click =====
+<div data-v-93ed37c0="" class="ask__bar"><button data-v-93ed37c0="" class="css-dev-only-do-not-override-1p3hq3p ant-btn ant-btn-primary ask__submit" type="button"><span data-v-93ed37c0="" role="img" aria-label="check" class="anticon anticon-check"><svg focusable="false" data-icon="check" width="1em" height="1em" fill="currentColor" aria-hidden="true" viewBox="64 64 896 896"><path d="M912 190h-69.9c-9.8 0-19.1 4.5-25.1 12.2L404.7 724.5 207 474a32 32 0 00-25.1-12.2H112c-6.7 0-10.4 7.7-6.3 12.9l273.9 347c12.8 16.2 37.4 16.2 50.3 0l488.4-618.9c4.1-5.1.4-12.8-6.3-12.8z"></path></svg><!----></span><span>提交回答</span></button><button data-v-93ed37c0="" class="css-dev-only-do-not-override-1p3hq3p ant-btn ant-btn-default ask__dial" type="button"><span data-v-93ed37c0="" role="img" aria-label="phone" class="anticon anticon-phone"><svg focusable="false" data-icon="phone" width="1em" height="1em" fill="currentColor" aria-hidden="true" viewBox="64 64 896 896"><path d="M877.1 238.7L770.6 132.3c-13-13-30.4-20.3-48.8-20.3s-35.8 7.2-48.8 20.3L558.3 246.8c-13 13-20.3 30.5-20.3 48.9 0 18.5 7.2 35.8 20.3 48.9l89.6 89.7a405.46 405.46 0 01-86.4 127.3c-36.7 36.9-79.6 66-127.2 86.6l-89.6-89.7c-13-13-30.4-20.3-48.8-20.3a68.2 68.2 0 00-48.8 20.3L132.3 673c-13 13-20.3 30.5-20.3 48.9 0 18.5 7.2 35.8 20.3 48.9l106.4 106.4c22.2 22.2 52.8 34.9 84.2 34.9 6.5 0 12.8-.5 19.2-1.6 132.4-21.8 263.8-92.3 369.9-198.3C818 606 888.4 474.6 910.4 342.1c6.3-37.6-6.3-76.3-33.3-103.4zm-37.6 91.5c-19.5 117.9-82.9 235.5-178.4 331s-213 158.9-330.9 178.4c-14.8 2.5-30-2.5-40.8-13.2L184.9 721.9 295.7 611l119.8 120 .9.9 21.6-8a481.29 481.29 0 00285.7-285.8l8-21.6-120.8-120.7 110.8-110.9 104.5 104.5c10.8 10.8 15.8 26 13.3 40.8z"></path></svg><!----></span><span>拨号并回答</span></button><span data-v-93ed37c0="" class="ant-typography ant-typography-secondary ask__selected css-dev-only-do-not-override-1p3hq3p">已选：现在打<!----></span></div>
+
+===== (3b) failure detail emitted =====
+该号码不在允许的外呼白名单里
+
+===== (3c) antd message node =====
+该号码不在允许的外呼白名单里
+

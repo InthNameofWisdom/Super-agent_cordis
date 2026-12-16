@@ -1,0 +1,15 @@
+# SDK session transcripts + index.json (contract §3.7)
+.sessions/
+# 生成的 .mcp.json（后端启动时写入当前解释器绝对路径）；入库的是 .mcp.json.example
+.mcp.json
+.dev-logs/
+.tmp/
+__pycache__/
+node_modules/
+dist/
+.npm-cache/
+
+# 本地密钥（含 SEARCH_TAVILY_API_KEY 等），绝不入库
+.env
+backend/.env
+*.env.local

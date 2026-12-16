@@ -1,0 +1,24 @@
+event: session
+data: {"session_id":"s-tool","created":true}
+
+event: reasoning
+data: {"text":"需要先列目录"}
+
+event: tool_start
+data: {"id":"t1","name":"shell","args":{"cmd":"ls"}}
+
+event: delta
+data: {"text":"正在读取…"}
+
+event: tool_end
+data: {"id":"t1","name":"shell","is_error":false,"preview":"a.txt\nb.txt"}
+
+event: tool_start
+data: {"id":"t2","name":"shell","args":{"cmd":"cat nope"}}
+
+event: tool_end
+data: {"id":"t2","name":"shell","is_error":true,"preview":"no such file"}
+
+event: done
+data: {"session_id":"s-tool","stop_reason":"settled"}
+

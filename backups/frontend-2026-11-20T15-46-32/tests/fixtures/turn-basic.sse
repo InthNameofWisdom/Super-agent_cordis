@@ -1,0 +1,18 @@
+event: session
+data: {"session_id":"s-basic","created":true}
+
+event: heartbeat
+data: {"ts":1720000000}
+
+event: delta
+data: {"text":"当前目录有 "}
+
+event: delta
+data: {"text":"3 个文件。"}
+
+event: heartbeat
+data: {"ts":1720000015}
+
+event: done
+data: {"session_id":"s-basic","stop_reason":"settled"}
+

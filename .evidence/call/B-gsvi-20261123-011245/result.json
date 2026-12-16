@@ -1,0 +1,50 @@
+{
+  "call_id": "B-gsvi-20261123-011245",
+  "script_id": "B-barge-in",
+  "started_at": "2026-11-22T17:12:45.332+00:00",
+  "ended_at": "2026-11-22T17:13:32.090+00:00",
+  "duration_ms": 46758,
+  "first_audio_ms": 4804,
+  "steps": [
+    {
+      "step_id": "intro",
+      "text": "您好，这里是智能外呼中心。我们注意到您提交了售后工单。工程师已经完成预约。",
+      "first_audio_ms": 4804,
+      "playback_ms": 108,
+      "interrupted_digit": "1",
+      "interrupted_at_ms": 108,
+      "digits_collected": [
+        "1"
+      ],
+      "matched_next": null,
+      "attempts": 1
+    },
+    {
+      "step_id": "menu",
+      "text": "按一确认时间。按二重新安排。",
+      "first_audio_ms": 16926,
+      "playback_ms": 8868,
+      "interrupted_digit": null,
+      "interrupted_at_ms": null,
+      "digits_collected": [],
+      "matched_next": "wrapup",
+      "attempts": 2
+    },
+    {
+      "step_id": "wrapup",
+      "text": "一直没有收到您的按键，我先把这次通话结束了。",
+      "first_audio_ms": 6766,
+      "playback_ms": 6231,
+      "interrupted_digit": null,
+      "interrupted_at_ms": null,
+      "digits_collected": [],
+      "matched_next": null,
+      "attempts": 1
+    }
+  ],
+  "digits": [
+    "1"
+  ],
+  "outcome": "completed",
+  "error": null
+}

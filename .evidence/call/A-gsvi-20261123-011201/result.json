@@ -1,0 +1,50 @@
+{
+  "call_id": "A-gsvi-20261123-011201",
+  "script_id": "A-normal",
+  "started_at": "2026-11-22T17:12:01.093+00:00",
+  "ended_at": "2026-11-22T17:12:45.308+00:00",
+  "duration_ms": 44215,
+  "first_audio_ms": 9683,
+  "steps": [
+    {
+      "step_id": "greet",
+      "text": "您好，这里是智能外呼中心。我们想和您确认一下上门时间。",
+      "first_audio_ms": 9683,
+      "playback_ms": 8682,
+      "interrupted_digit": null,
+      "interrupted_at_ms": null,
+      "digits_collected": [],
+      "matched_next": null,
+      "attempts": 1
+    },
+    {
+      "step_id": "menu",
+      "text": "按一确认明天上午。按二改为明天下午。",
+      "first_audio_ms": null,
+      "playback_ms": 0,
+      "interrupted_digit": "1",
+      "interrupted_at_ms": 214,
+      "digits_collected": [
+        "1"
+      ],
+      "matched_next": "confirm",
+      "attempts": 1
+    },
+    {
+      "step_id": "confirm",
+      "text": "好的，已经为您确认明天上午。感谢您的配合。",
+      "first_audio_ms": 18349,
+      "playback_ms": 7242,
+      "interrupted_digit": null,
+      "interrupted_at_ms": null,
+      "digits_collected": [],
+      "matched_next": null,
+      "attempts": 1
+    }
+  ],
+  "digits": [
+    "1"
+  ],
+  "outcome": "completed",
+  "error": null
+}

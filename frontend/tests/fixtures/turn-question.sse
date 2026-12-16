@@ -1,0 +1,21 @@
+event: session
+data: {"session_id":"s-ask","created":true}
+
+event: delta
+data: {"text":"我先确认一下。"}
+
+event: tool_start
+data: {"id":"t-ask","name":"mcp","args":{"action":"call","server":"ask","name":"ask_user","arguments":{"question":"选一个"}}}
+
+event: question
+data: {"question_id":"q-1a2b","header":"重启方式","question":"需要重启应用，您希望怎么重启？","options":[{"label":"我从 IDE 重启","description":"推荐"},{"label":"你来停旧进程并起新实例","description":null}],"multi_select":false,"allow_custom":true}
+
+event: tool_end
+data: {"id":"t-ask","name":"mcp","is_error":false,"preview":"{\"answer\":{\"labels\":[\"我从 IDE 重启\"]}}"}
+
+event: delta
+data: {"text":"收到，我继续。"}
+
+event: done
+data: {"session_id":"s-ask","stop_reason":"settled"}
+

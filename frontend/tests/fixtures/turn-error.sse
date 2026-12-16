@@ -1,0 +1,9 @@
+event: session
+data: {"session_id":"s-err","created":true}
+
+event: delta
+data: {"text":"半个回答"}
+
+event: error
+data: {"code":"sdk_error","message":"模型调用失败"}
+

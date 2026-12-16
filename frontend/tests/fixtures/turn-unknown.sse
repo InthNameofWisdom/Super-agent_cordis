@@ -1,0 +1,27 @@
+event: session
+data: {"session_id":"s-odd","created":false}
+
+event: mystery
+data: {"whatever":1}
+
+event: delta
+data: {"text":"ok"}
+
+event: delta
+data: {not valid json
+
+event: delta
+data: [1,2,3]
+
+event: tool_start
+data: {"id":"t9"}
+
+event: heartbeat
+data: {"ts":"not-a-number"}
+
+event: delta
+data: {"text":"，继续"}
+
+event: done
+data: {"session_id":"s-odd","stop_reason":"aborted"}
+

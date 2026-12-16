@@ -1,0 +1,81 @@
+== 本地外呼演练验收（tts=gsvi, playback_speed=1.0, step_timeout=1500ms）==
+provider: {'provider': 'gsvi', 'stub': False, 'base_url': 'http://26.10.87.97:8000', 'endpoint': '/v1/audio/speech', 'model': 'GSVI-v4', 'voice': '卡提希娅_ZH', 'text_lang': '中文', 'emotion': '默认', 'app_key_set': False}
+health: {'ok': True, 'base_url': 'http://26.10.87.97:8000', 'versions': ['v2', 'v2Pro', 'v2ProPlus', 'v3', 'v4'], 'status': 200}
+
+== 场景 A：正常按键 → 分支到确认步 ==
+话术: {"id": "A-normal", "start_id": "greet", "steps": [{"id": "greet", "wait_for": "none", "timeout_ms": 5000, "retry": 0, "on_dtmf": {}, "on_timeout": null, "on_retry_exhausted": null, "next": null}, {"id": "menu", "wait_for": "dtmf", "timeout_ms": 1500, "retry": 1, "on_dtmf": {"1": "confirm", "2": "reschedule"}, "on_timeout": null, "on_retry_exhausted": "fallback", "next": null}, {"id": "confirm", "wait_for": "none", "timeout_ms": 5000, "retry": 0, "on_dtmf": {}, "on_timeout": null, "on_retry_exhausted": null, "next": "end"}, {"id": "reschedule", "wait_for": "none", "timeout_ms": 5000, "retry": 0, "on_dtmf": {}, "on_timeout": null, "on_retry_exhausted": null, "next": "end"}, {"id": "fallback", "wait_for": "none", "timeout_ms": 5000, "retry": 0, "on_dtmf": {}, "on_timeout": null, "on_retry_exhausted": null, "next": "end"}]}
+  call_id    : A-gsvi-20261123-005440
+  outcome    : completed    error=None
+  分支走向   : greet -> menu -> confirm
+  首音频延迟 : 5152 ms
+  总时长     : 46887 ms   digits=['1']
+    #0 greet    首音频  5152ms 播放  8286ms attempts=1 digits=[] 打断=-@None -> (顺序/结束)
+    #1 menu     首音频  8923ms 播放  6774ms attempts=1 digits=['1'] 打断=-@None -> confirm
+    #2 confirm  首音频  9411ms 播放  7494ms attempts=1 digits=[] 打断=-@None -> (顺序/结束)
+  合成调用   : 6 次   pipeline aclose=3
+  通道事件   : [('dtmf', '1', 24816)]
+  残留任务   : 0
+  证据文件   : 8 个（C:\Users\Thinkbook16pro\Desktop\super agent\.evidence\call\A-gsvi-20261123-005440）
+  事件流前 8 行：
+    {"ts_ms": 1, "event": "step_start", "call_id": "A-gsvi-20261123-005440", "step_id": "greet", "attempt": 1, "max_attempts": 1, "wait_for": "none", "timeout_ms": 5000, "retry": 0, "text": "您好，这里是智能外呼中心。我们想和您确认一下上门时间。"}
+    {"ts_ms": 5153, "event": "step_audio_first", "call_id": "A-gsvi-20261123-005440", "step_id": "greet", "first_audio_ms": 5152, "tts_latency_ms": 5152, "index": 0, "bytes": 69164, "mime": "audio/wav", "cached": false}
+    {"ts_ms": 14046, "event": "step_end", "call_id": "A-gsvi-20261123-005440", "step_id": "greet", "playback_ms": 8286, "first_audio_ms": 5152, "attempts": 1, "digits_collected": [], "interrupted_digit": null, "interrupted_at_ms": null, "matched_next": null, "terminal": null}
+    {"ts_ms": 14054, "event": "step_start", "call_id": "A-gsvi-20261123-005440", "step_id": "menu", "attempt": 1, "max_attempts": 2, "wait_for": "dtmf", "timeout_ms": 1500, "retry": 1, "text": "按一确认明天上午。按二改为明天下午。"}
+    {"ts_ms": 22977, "event": "step_audio_first", "call_id": "A-gsvi-20261123-005440", "step_id": "menu", "first_audio_ms": 8923, "tts_latency_ms": 8922, "index": 0, "bytes": 47852, "mime": "audio/wav", "cached": false}
+    {"ts_ms": 29971, "event": "dtmf", "call_id": "A-gsvi-20261123-005440", "step_id": "menu", "digit": "1", "interrupted": false, "at_ms": 24816, "attempt": 1, "matched": "confirm"}
+    {"ts_ms": 29971, "event": "step_end", "call_id": "A-gsvi-20261123-005440", "step_id": "menu", "playback_ms": 6774, "first_audio_ms": 8923, "attempts": 1, "digits_collected": ["1"], "interrupted_digit": null, "interrupted_at_ms": null, "matched_next": "confirm", "terminal": null}
+    {"ts_ms": 29971, "event": "step_start", "call_id": "A-gsvi-20261123-005440", "step_id": "confirm", "attempt": 1, "max_attempts": 1, "wait_for": "none", "timeout_ms": 5000, "retry": 0, "text": "好的，已经为您确认明天上午。感谢您的配合。"}
+  => PASS
+
+== 场景 B：播放中被打断 + 第 2 步重试耗尽 ==
+话术: {"id": "B-barge-in", "start_id": "intro", "steps": [{"id": "intro", "wait_for": "none", "timeout_ms": 5000, "retry": 0, "on_dtmf": {}, "on_timeout": null, "on_retry_exhausted": null, "next": null}, {"id": "menu", "wait_for": "dtmf", "timeout_ms": 1500, "retry": 1, "on_dtmf": {"1": "confirm", "2": "confirm"}, "on_timeout": null, "on_retry_exhausted": "wrapup", "next": null}, {"id": "confirm", "wait_for": "none", "timeout_ms": 5000, "retry": 0, "on_dtmf": {}, "on_timeout": null, "on_retry_exhausted": null, "next": "end"}, {"id": "wrapup", "wait_for": "none", "timeout_ms": 5000, "retry": 0, "on_dtmf": {}, "on_timeout": null, "on_retry_exhausted": null, "next": "end"}]}
+  call_id    : B-gsvi-20261123-005527
+  outcome    : completed    error=None
+  分支走向   : intro -> menu -> wrapup
+  首音频延迟 : 9719 ms
+  总时长     : 46315 ms   digits=['1']
+    #0 intro    首音频  9719ms 播放   106ms attempts=1 digits=['1'] 打断=1@106 -> (顺序/结束)
+    #1 menu     首音频 12384ms 播放  9444ms attempts=2 digits=[] 打断=-@None -> wrapup
+    #2 wrapup   首音频  6032ms 播放  5583ms attempts=1 digits=[] 打断=-@None -> (顺序/结束)
+  合成调用   : 6 次   pipeline aclose=4
+  通道事件   : [('dtmf', '1', 100), ('timeout', None, 18738), ('timeout', None, 24979)]
+  残留任务   : 0
+  证据文件   : 8 个（C:\Users\Thinkbook16pro\Desktop\super agent\.evidence\call\B-gsvi-20261123-005527）
+  事件流前 8 行：
+    {"ts_ms": 1, "event": "step_start", "call_id": "B-gsvi-20261123-005527", "step_id": "intro", "attempt": 1, "max_attempts": 1, "wait_for": "none", "timeout_ms": 5000, "retry": 0, "text": "您好，这里是智能外呼中心。我们注意到您提交了售后工单。工程师已经完成预约。"}
+    {"ts_ms": 9720, "event": "step_audio_first", "call_id": "B-gsvi-20261123-005527", "step_id": "intro", "first_audio_ms": 9719, "tts_latency_ms": 9719, "index": 0, "bytes": 69740, "mime": "audio/wav", "cached": false}
+    {"ts_ms": 9827, "event": "dtmf", "call_id": "B-gsvi-20261123-005527", "step_id": "intro", "digit": "1", "interrupted": true, "at_ms": 106, "attempt": 1, "played_ms": 106, "matched": null}
+    {"ts_ms": 9835, "event": "step_end", "call_id": "B-gsvi-20261123-005527", "step_id": "intro", "playback_ms": 106, "first_audio_ms": 9719, "attempts": 1, "digits_collected": ["1"], "interrupted_digit": "1", "interrupted_at_ms": 106, "matched_next": null, "terminal": null}
+    {"ts_ms": 9835, "event": "step_start", "call_id": "B-gsvi-20261123-005527", "step_id": "menu", "attempt": 1, "max_attempts": 2, "wait_for": "dtmf", "timeout_ms": 1500, "retry": 1, "text": "按一确认时间。按二重新安排。"}
+    {"ts_ms": 22219, "event": "step_audio_first", "call_id": "B-gsvi-20261123-005527", "step_id": "menu", "first_audio_ms": 12384, "tts_latency_ms": 12380, "index": 0, "bytes": 39212, "mime": "audio/wav", "cached": false}
+    {"ts_ms": 28458, "event": "timeout", "call_id": "B-gsvi-20261123-005527", "step_id": "menu", "kind": "timeout", "waited_ms": 18738, "attempt": 1, "will_retry": true}
+    {"ts_ms": 28459, "event": "step_start", "call_id": "B-gsvi-20261123-005527", "step_id": "menu", "attempt": 2, "max_attempts": 2, "wait_for": "dtmf", "timeout_ms": 1500, "retry": 1, "text": "按一确认时间。按二重新安排。"}
+  => PASS
+
+== 场景 C：播放中被挂机 ==
+话术: {"id": "C-hangup", "start_id": "intro", "steps": [{"id": "intro", "wait_for": "none", "timeout_ms": 5000, "retry": 0, "on_dtmf": {}, "on_timeout": null, "on_retry_exhausted": null, "next": null}, {"id": "menu", "wait_for": "dtmf", "timeout_ms": 1500, "retry": 0, "on_dtmf": {"1": "confirm"}, "on_timeout": null, "on_retry_exhausted": null, "next": null}, {"id": "confirm", "wait_for": "none", "timeout_ms": 5000, "retry": 0, "on_dtmf": {}, "on_timeout": null, "on_retry_exhausted": null, "next": "end"}]}
+  call_id    : C-gsvi-20261123-005613
+  outcome    : hung_up    error=None
+  分支走向   : intro
+  首音频延迟 : 9261 ms
+  总时长     : 9371 ms   digits=[]
+    #0 intro    首音频  9261ms 播放   102ms attempts=1 digits=[] 打断=-@102 -> (顺序/结束)
+  合成调用   : 2 次   pipeline aclose=1
+  通道事件   : [('hangup', None, 100)]
+  残留任务   : 0
+  证据文件   : 3 个（C:\Users\Thinkbook16pro\Desktop\super agent\.evidence\call\C-gsvi-20261123-005613）
+  事件流前 8 行：
+    {"ts_ms": 1, "event": "step_start", "call_id": "C-gsvi-20261123-005613", "step_id": "intro", "attempt": 1, "max_attempts": 1, "wait_for": "none", "timeout_ms": 5000, "retry": 0, "text": "您好，这里是智能外呼中心。占用您一分钟时间。"}
+    {"ts_ms": 9263, "event": "step_audio_first", "call_id": "C-gsvi-20261123-005613", "step_id": "intro", "first_audio_ms": 9261, "tts_latency_ms": 9261, "index": 0, "bytes": 73772, "mime": "audio/wav", "cached": false}
+    {"ts_ms": 9364, "event": "hangup", "call_id": "C-gsvi-20261123-005613", "step_id": "intro", "during": "playback", "at_ms": 100, "played_ms": 102}
+    {"ts_ms": 9372, "event": "step_end", "call_id": "C-gsvi-20261123-005613", "step_id": "intro", "playback_ms": 102, "first_audio_ms": 9261, "attempts": 1, "digits_collected": [], "interrupted_digit": null, "interrupted_at_ms": 102, "matched_next": null, "terminal": "hung_up"}
+    {"ts_ms": 9373, "event": "call_end", "call_id": "C-gsvi-20261123-005613", "outcome": "hung_up", "duration_ms": 9371, "digits": [], "steps": ["intro"], "first_audio_ms": 9261, "error": null}
+  => PASS
+
+== 汇总 ==
+  A: outcome=completed 首音频=5152ms 总时长=46887ms 分支=['greet', 'menu', 'confirm']
+  B: outcome=completed 首音频=9719ms 总时长=46315ms 分支=['intro', 'menu', 'wrapup']
+  C: outcome=hung_up   首音频=9261ms 总时长=9371ms 分支=['intro']
+
+PASS：三个场景的分支、打断、挂机、事件流全部符合断言
+证据目录：C:\Users\Thinkbook16pro\Desktop\super agent\.evidence\call

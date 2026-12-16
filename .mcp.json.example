@@ -1,0 +1,25 @@
+{
+  "mcpServers": {
+    "ask": {
+      "command": "python",
+      "args": [
+        "backend/mcp/ask_server.py"
+      ],
+      "requestTimeoutMs": 960000
+    },
+    "agents": {
+      "command": "python",
+      "args": [
+        "backend/mcp/agents_server.py"
+      ],
+      "requestTimeoutMs": 360000
+    },
+    "cordis": {
+      "command": "python",
+      "args": [
+        "backend/mcp/cordis_server.py"
+      ],
+      "requestTimeoutMs": 60000
+    }
+  }
+}

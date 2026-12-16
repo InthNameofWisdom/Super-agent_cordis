@@ -1,0 +1,855 @@
+<script setup lang="ts">
+import { computed, ref } from "vue";
+import { Alert, Button, Collapse, CollapsePanel, Input, message, Modal, Popconfirm, Progress, Segmented, Spin, Tag, Typography } from "ant-design-vue";
+import { DeleteOutlined, EditOutlined, PlusOutlined } from "@ant-design/icons-vue";
+import { contextBarPercent, formatContext, formatCost, formatCount, formatPercent } from "../lib/usage";
+import { MODE_OPTIONS } from "../lib/call";
+import {
+  DELETE_BUSY,
+  DELETE_GONE,
+  MODE_LABELS,
+  deleteConfirmText,
+  deleteSession,
+  displayTitle,
+  formatMessageCount,
+  pruneSessions,
+  pruneSuccessText,
+  relativeTime,
+  renameSession,
+  retentionLine,
+  sessionsCapacityLine,
+} from "../lib/sessions";
+import type { SessionEntry } from "../lib/sessions";
+import type { AgentMode, SessionStats } from "../types";
+import type { HealthState, TurnHistoryItem, TurnStatus } from "../viewModels";
+
+/** 左栏 = 工作区信息 + 会话历史（后端 /sessions）+ 折叠的本会话回合。 */
+const props = defineProps<{
+  sessionId: string | null;
+  modelLabel: string;
+  health: HealthState;
+  turns: TurnHistoryItem[];
+  stats: SessionStats | null;
+  phase: string;
+  statusLabel: string;
+  sessions: SessionEntry[];
+  sessionsLoading: boolean;
+  sessionsError: string;
+  /** 正在切换/新建：列表点击与改名入口先禁掉，避免半切换。 */
+  busy: boolean;
+  /** 正在切换的目标会话（行内 Spin）。 */
+  switchingTo: string | null;
+  apiBase: string;
+  /** 契约 v1.7 §3.8：0 = 关闭自动清理（清理按钮禁用），null = 后端没给。 */
+  retentionDays: number | null;
+  totalBytes: number | null;
+}>();
+
+const emit = defineEmits<{
+  "select-turn": [key: string];
+  "probe-health": [];
+  "new-session": [];
+  "select-session": [sessionId: string];
+  "retry-sessions": [];
+  renamed: [];
+  /** 列表需要刷新；id 是刚被删掉（或已经不在了）的会话，父组件据此判断是否要回空态。 */
+  deleted: [sessionId: string];
+  /** 清理完成后要刷新；removedIds 用于判断当前会话是否已被清掉。 */
+  pruned: [removedIds: string[]];
+}>();
+
+const STATE_LABEL: Record<TurnStatus, string> = {
+  running: "进行中",
+  done: "完成",
+  error: "出错",
+  cancelled: "已取消",
+};
+
+/** 「本会话回合」默认折叠，避免左栏两个长列表互相挤。 */
+const turnPanels = ref<string[]>([]);
+
+const healthLabel = computed(() => {
+  if (props.health === "online") return "后端在线";
+  if (props.health === "offline") return "后端离线（发送会失败）";
+  return "探活中…";
+});
+const healthTone = computed(() => (props.health === "offline" ? "warning" : "secondary"));
+
+/** /stats 真值（用量面板回报）：没有会话时一律破折号，不编数字。 */
+const barPercent = computed(() => (props.stats ? contextBarPercent(props.stats.context) : 0));
+const contextText = computed(() => (props.stats ? formatContext(props.stats.context) : "—"));
+const tokensText = computed(() => (props.stats ? formatCount(props.stats.tokens.total) : "—"));
+const costText = computed(() => formatCost(props.stats?.cost ?? null));
+const usagePercent = computed(() => (props.stats ? formatPercent(props.stats.context.percent) : "—"));
+const turnHeader = computed(() => "本会话回合 · " + props.turns.length);
+
+/** 列表顶部按模式筛选：全部 / 对话 / 执行 / 外呼，纯本地过滤，不发新请求。 */
+type ModeFilter = "all" | AgentMode;
+const MODE_FILTERS: { label: string; value: ModeFilter }[] = [
+  { label: "全部", value: "all" },
+  ...MODE_OPTIONS.map((option) => ({ label: option.label, value: option.value as ModeFilter })),
+];
+const modeFilter = ref<ModeFilter>("all");
+const visibleSessions = computed(() =>
+  modeFilter.value === "all"
+    ? props.sessions
+    : props.sessions.filter((entry) => entry.mode === modeFilter.value),
+);
+/** 有会话但当前筛选一条都没有：给空态文案，别让人以为历史被清空了。 */
+const filteredEmpty = computed(() => props.sessions.length > 0 && visibleSessions.value.length === 0);
+const filterLabel = computed(() => (modeFilter.value === "all" ? "全部" : MODE_LABELS[modeFilter.value]));
+
+function pickFilter(value: string | number): void {
+  if (value === "all" || value === "chat" || value === "work" || value === "outbound") modeFilter.value = value;
+}
+
+const renameTarget = ref<SessionEntry | null>(null);
+const renameDraft = ref("");
+const renameError = ref("");
+const renameBusy = ref(false);
+const renameOpen = computed(() => renameTarget.value !== null);
+
+function openRename(entry: SessionEntry): void {
+  renameTarget.value = entry;
+  renameDraft.value = entry.title;
+  renameError.value = "";
+}
+
+function closeRename(): void {
+  if (renameBusy.value) return;
+  renameTarget.value = null;
+  renameError.value = "";
+}
+
+/** 标题栏右侧容量信息 + 下方保留策略小字（都用 /sessions 的真值，缺字段不编数字）。 */
+const capacityLine = computed(() => sessionsCapacityLine(props.sessions.length, props.totalBytes));
+const retentionNote = computed(() => retentionLine(props.retentionDays));
+const pruneDisabled = computed(() => props.retentionDays === 0);
+/** 0 天是"关闭自动清理"，要把原因说出来，而不是给个哑掉的按钮。 */
+const pruneHint = computed(() => (props.retentionDays === 0 ? "自动清理已关闭（SESSION_RETENTION_DAYS=0）" : ""));
+const prunePrompt = computed(() =>
+  props.retentionDays !== null && props.retentionDays > 0
+    ? `将删除超过 ${props.retentionDays} 天的会话（不可恢复）`
+    : "将删除过期的会话（不可恢复）",
+);
+
+/** 待确认删除的会话（null = 弹窗关闭）；危险操作放进受控 Modal，不进浮层 Popconfirm。 */
+const pendingDelete = ref<SessionEntry | null>(null);
+const deleting = ref(false);
+const pruneBusy = ref(false);
+
+/**
+ * 删除确认必须是组件内声明式 <Modal>：命令式的 Modal.confirm 不继承 ConfigProvider 上下文，
+ * 会渲染成「删 除」「取 消」（antd 的 CJK 自动插空格）且用默认主题。
+ */
+function askDelete(entry: SessionEntry): void {
+  if (props.busy || deleting.value) return;
+  pendingDelete.value = entry;
+}
+
+function closeDelete(): void {
+  if (deleting.value) return;
+  pendingDelete.value = null;
+}
+
+async function confirmDelete(): Promise<void> {
+  const entry = pendingDelete.value;
+  if (!entry || deleting.value) return;
+  deleting.value = true;
+  const result = await deleteSession(props.apiBase, entry.session_id);
+  deleting.value = false;
+  // 成功 / 409 / 404 / 网络失败四条路径都要把弹窗状态清干净，避免下次打开残留上一条的标题。
+  pendingDelete.value = null;
+  if (result.ok) {
+    message.success("已删除该会话");
+    emit("deleted", entry.session_id);
+    return;
+  }
+  // 409：这一轮还没结束，行与当前会话都不许动。
+  if (result.error.status === 409) {
+    message.warning(DELETE_BUSY);
+    return;
+  }
+  // 404：幽灵行，给提示并让父组件刷新列表把它清掉。
+  if (result.error.status === 404) {
+    message.info(DELETE_GONE);
+    emit("deleted", entry.session_id);
+    return;
+  }
+  message.error(result.error.message);
+}
+
+/** 清理过期：不传 older_than_days，用后端 SESSION_RETENTION_DAYS 的口径。 */
+async function runPrune(): Promise<void> {
+  if (pruneDisabled.value || pruneBusy.value) return;
+  pruneBusy.value = true;
+  const result = await pruneSessions(props.apiBase);
+  pruneBusy.value = false;
+  if (!result.ok) {
+    message.error(result.error.message);
+    return;
+  }
+  message.success(pruneSuccessText(result.data));
+  emit("pruned", result.data.removed_ids);
+}
+
+async function submitRename(): Promise<void> {
+  const target = renameTarget.value;
+  if (!target || renameBusy.value) return;
+  renameBusy.value = true;
+  renameError.value = "";
+  const result = await renameSession(props.apiBase, target.session_id, renameDraft.value);
+  renameBusy.value = false;
+  if (!result.ok) {
+    renameError.value = result.error.message;
+    return;
+  }
+  renameTarget.value = null;
+  emit("renamed");
+}
+</script>
+
+<template>
+  <div class="side">
+    <div class="side__brand">
+      <Typography.Text class="side__name" strong>Agent Playground</Typography.Text>
+      <Typography.Text class="side__tagline" type="secondary">Vue 3 + TypeScript · 手写 SSE 解析</Typography.Text>
+    </div>
+
+    <section class="side__block" aria-label="工作区">
+      <Typography.Text class="side__label" type="secondary">工作区</Typography.Text>
+      <Tag class="side__model" :bordered="false">{{ modelLabel || "模型未就绪" }}</Tag>
+      <div class="side__row">
+        <span class="side__dot" :data-health="health"></span>
+        <Typography.Text class="side__note" :type="healthTone">{{ healthLabel }}</Typography.Text>
+        <span class="side__spacer"></span>
+        <button type="button" class="side__link" @click="emit('probe-health')">重新探测</button>
+      </div>
+      <div class="side__row">
+        <Typography.Text class="side__note" type="secondary">session:</Typography.Text>
+        <code class="side__sid">{{ sessionId ?? "尚未开始" }}</code>
+      </div>
+    </section>
+
+    <Button class="side__new" type="primary" block :disabled="busy" @click="emit('new-session')">
+      <template #icon><PlusOutlined /></template>
+      新会话
+    </Button>
+
+    <section class="side__sessions" aria-label="会话历史">
+      <div class="side__row side__head">
+        <Typography.Text class="side__label" type="secondary">会话历史</Typography.Text>
+        <span class="side__spacer"></span>
+        <div class="side__headRight">
+          <span class="side__count">{{ capacityLine }}</span>
+          <Popconfirm
+            title="清理过期会话？"
+            :description="prunePrompt"
+            ok-text="清理"
+            cancel-text="取消"
+            :disabled="pruneDisabled"
+            @confirm="runPrune"
+          >
+            <Button
+              class="side__prune"
+              size="small"
+              :disabled="pruneDisabled"
+              :loading="pruneBusy"
+              :title="pruneHint || undefined"
+            >
+              清理过期
+            </Button>
+          </Popconfirm>
+        </div>
+      </div>
+      <Typography.Text class="side__note side__retention" type="secondary">{{ retentionNote }}</Typography.Text>
+
+      <Segmented
+        class="side__filter"
+        size="small"
+        :value="modeFilter"
+        :options="MODE_FILTERS"
+        aria-label="按模式筛选会话"
+        @change="pickFilter"
+      />
+
+      <div v-if="sessionsLoading" class="side__loading">
+        <Spin size="small" />
+        <Typography.Text class="side__note" type="secondary">读取会话列表…</Typography.Text>
+      </div>
+
+      <Alert v-else-if="sessionsError" class="side__error" type="warning" :message="sessionsError" show-icon>
+        <template #action>
+          <button type="button" class="side__link" @click="emit('retry-sessions')">重试</button>
+        </template>
+      </Alert>
+
+      <Typography.Text v-else-if="!sessions.length" class="side__note" type="secondary">
+        还没有历史会话（发一条消息就会自动存下来）
+      </Typography.Text>
+
+      <Typography.Text v-else-if="filteredEmpty" class="side__note side__filterEmpty" type="secondary">
+        没有「{{ filterLabel }}」模式的会话，切回「全部」看看
+      </Typography.Text>
+
+      <ol v-else class="sess">
+        <li v-for="entry in visibleSessions" :key="entry.session_id" class="sess__row">
+          <button
+            type="button"
+            class="sess__item"
+            :class="{ 'is-active': entry.session_id === sessionId }"
+            :data-session-id="entry.session_id"
+            :data-mode="entry.mode"
+            :aria-current="entry.session_id === sessionId ? 'true' : undefined"
+            :disabled="busy"
+            :title="entry.title"
+            @click="emit('select-session', entry.session_id)"
+          >
+            <span class="sess__head">
+              <Tag class="sess__mode" :data-mode="entry.mode" :bordered="false">{{ MODE_LABELS[entry.mode] }}</Tag>
+              <span class="sess__title">{{ displayTitle(entry) }}</span>
+            </span>
+            <span class="sess__meta">
+              {{ relativeTime(entry.updated_at) }} · {{ formatMessageCount(entry.message_count) }}
+            </span>
+            <Spin v-if="switchingTo === entry.session_id" size="small" />
+          </button>
+          <button
+            type="button"
+            class="sess__rename"
+            :aria-label="'重命名 ' + displayTitle(entry)"
+            @click="openRename(entry)"
+          >
+            <EditOutlined />
+          </button>
+          <button
+            type="button"
+            class="sess__delete"
+            :aria-label="'删除 ' + displayTitle(entry)"
+            :disabled="busy"
+            @click.stop="askDelete(entry)"
+          >
+            <DeleteOutlined />
+          </button>
+        </li>
+      </ol>
+    </section>
+
+    <Collapse v-model:activeKey="turnPanels" class="side__turns" ghost>
+      <CollapsePanel key="turns" :header="turnHeader">
+        <Typography.Text v-if="!turns.length" class="side__note" type="secondary">
+          这一会话还没有回合
+        </Typography.Text>
+        <ol v-else class="hl">
+          <li v-for="item in turns" :key="item.key">
+            <button
+              type="button"
+              class="hl__item"
+              :class="{ 'is-active': item.active }"
+              :data-state="item.status"
+              :aria-current="item.active ? 'true' : undefined"
+              @click="emit('select-turn', item.key)"
+            >
+              <span class="hl__index">{{ item.index }}</span>
+              <span class="hl__prompt">{{ item.prompt }}</span>
+              <span class="hl__state">{{ STATE_LABEL[item.status] }}</span>
+            </button>
+          </li>
+        </ol>
+      </CollapsePanel>
+    </Collapse>
+
+    <div class="side__foot">
+      <div class="side__row">
+        <Typography.Text class="side__label" type="secondary">上下文占用</Typography.Text>
+        <span class="side__spacer"></span>
+        <Typography.Text class="side__note" type="secondary">{{ usagePercent }}</Typography.Text>
+      </div>
+      <Progress class="side__bar" :percent="barPercent" :show-info="false" size="small" />
+      <Typography.Text class="side__note side__ctx" type="secondary">{{ contextText }}</Typography.Text>
+      <div class="side__row">
+        <Typography.Text class="side__note" type="secondary">tokens {{ tokensText }}</Typography.Text>
+        <span class="side__spacer"></span>
+        <Typography.Text class="side__note" type="secondary">cost {{ costText }}</Typography.Text>
+      </div>
+      <div class="side__row side__state" :data-phase="phase">
+        <span class="side__dot" :data-phase="phase"></span>
+        <Typography.Text class="side__note">{{ statusLabel }}</Typography.Text>
+      </div>
+    </div>
+
+    <Modal
+      :open="renameOpen"
+      title="重命名会话"
+      ok-text="保存"
+      cancel-text="取消"
+      :confirm-loading="renameBusy"
+      @ok="submitRename"
+      @cancel="closeRename"
+    >
+      <div class="rename">
+        <Input
+          v-model:value="renameDraft"
+          :maxlength="60"
+          placeholder="给这条会话起个名字"
+          @press-enter="submitRename"
+        />
+        <Alert v-if="renameError" class="rename__error" type="error" :message="renameError" show-icon />
+      </div>
+    </Modal>
+
+    <!-- 声明式受控 Modal：在组件树里才能继承 ConfigProvider / XProvider（按钮不插空格、走我们的 token）。 -->
+    <Modal
+      :open="pendingDelete !== null"
+      title="删除这条会话？"
+      ok-text="删除"
+      ok-type="danger"
+      cancel-text="取消"
+      :confirm-loading="deleting"
+      @ok="confirmDelete"
+      @cancel="closeDelete"
+    >
+      <Typography.Text class="confirm" type="secondary">
+        {{ pendingDelete ? deleteConfirmText(pendingDelete) : "" }}
+      </Typography.Text>
+    </Modal>
+  </div>
+</template>
+
+<style scoped>
+.side {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ant-margin-sm);
+  min-height: 100%;
+  padding: var(--ant-padding-md);
+  background: var(--ant-color-bg-layout);
+}
+
+.side__brand {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ant-margin-xxs);
+}
+
+.side__name {
+  font-size: var(--ant-font-size-lg);
+}
+
+.side__tagline,
+.side__label,
+.side__note {
+  font-size: var(--ant-font-size-sm);
+}
+
+.side__block,
+.side__sessions {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ant-margin-xxs);
+  padding: var(--ant-padding-xs) var(--ant-padding-sm);
+  border: var(--ant-line-width, 1px) solid var(--ant-color-border-secondary);
+  border-radius: var(--ant-border-radius);
+  background: var(--ant-color-bg-container);
+}
+
+.side__sessions {
+  min-height: 0;
+  flex: 1 1 auto;
+}
+
+.side__row {
+  display: flex;
+  align-items: center;
+  gap: var(--ant-margin-xxs);
+  min-width: 0;
+}
+
+.side__spacer {
+  flex: 1;
+}
+
+.side__new {
+  flex: none;
+}
+
+.side__model {
+  margin: 0;
+  align-self: flex-start;
+  max-width: 100%;
+  overflow: hidden;
+  font-size: var(--ant-font-size-sm);
+  color: var(--ant-color-primary);
+  background: var(--ant-color-primary-bg);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.side__sid {
+  overflow: hidden;
+  font-family: var(--ant-font-family-code, monospace);
+  font-size: var(--ant-font-size-sm);
+  color: var(--ant-color-text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.side__count {
+  font-size: var(--ant-font-size-sm);
+  color: var(--ant-color-text-tertiary);
+}
+
+.side__link {
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--ant-color-primary);
+  font: inherit;
+  font-size: var(--ant-font-size-sm);
+  cursor: pointer;
+}
+
+.side__loading {
+  display: flex;
+  align-items: center;
+  gap: var(--ant-margin-xxs);
+}
+
+.side__error {
+  margin: 0;
+}
+
+.side__dot {
+  flex: none;
+  width: var(--ant-size-xxs);
+  height: var(--ant-size-xxs);
+  border-radius: 50%;
+  background: var(--ant-color-text-tertiary);
+}
+
+.side__dot[data-health="online"] {
+  background: var(--ant-color-success);
+}
+
+.side__dot[data-health="offline"] {
+  background: var(--ant-color-warning);
+}
+
+.side__state[data-phase="streaming"] .side__dot {
+  background: var(--ant-color-primary);
+}
+
+.side__state[data-phase="done"] .side__dot {
+  background: var(--ant-color-success);
+}
+
+.side__state[data-phase="error"] .side__dot {
+  background: var(--ant-color-error);
+}
+
+.side__state[data-phase="cancelled"] .side__dot {
+  background: var(--ant-color-warning);
+}
+
+.sess {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ant-margin-xxs);
+  max-height: 34vh;
+  margin: 0;
+  padding: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.sess__row {
+  display: flex;
+  align-items: stretch;
+  gap: var(--ant-margin-xxs);
+  min-width: 0;
+}
+
+.sess__item {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: var(--ant-margin-xxs);
+  min-width: 0;
+  overflow: hidden;
+  padding: var(--ant-padding-xxs) var(--ant-padding-xs);
+  border: var(--ant-line-width, 1px) solid transparent;
+  border-radius: var(--ant-border-radius-sm);
+  background: transparent;
+  color: var(--ant-color-text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.sess__item:hover {
+  background: var(--ant-color-fill-secondary);
+}
+
+.sess__item.is-active,
+.sess__item.is-active:hover {
+  border-color: var(--ant-color-primary-border);
+  background: var(--ant-color-primary-bg);
+  color: var(--ant-color-primary);
+}
+
+.sess__item:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+.sess__head {
+  display: flex;
+  align-items: center;
+  gap: var(--ant-margin-xxs);
+  min-width: 0;
+}
+
+/* 模式徽标：三种模式各给一个语义色，全部取 token，不写色值。 */
+.sess__mode {
+  flex: none;
+  margin: 0;
+  padding: 0 var(--ant-padding-xxs);
+  font-size: var(--ant-font-size-sm);
+  line-height: var(--ant-line-height-sm);
+  color: var(--ant-color-text-secondary);
+  background: var(--ant-color-fill-secondary);
+}
+
+.sess__mode[data-mode="chat"] {
+  color: var(--ant-color-info);
+  background: var(--ant-color-info-bg);
+}
+
+.sess__mode[data-mode="work"] {
+  color: var(--ant-color-primary);
+  background: var(--ant-color-primary-bg);
+}
+
+.sess__mode[data-mode="outbound"] {
+  color: var(--ant-color-warning);
+  background: var(--ant-color-warning-bg);
+}
+
+.side__filter {
+  align-self: flex-start;
+  max-width: 100%;
+}
+
+.side__filterEmpty {
+  display: block;
+}
+
+.sess__title {
+  min-width: 0;
+  overflow: hidden;
+  font-size: var(--ant-font-size-sm);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sess__meta {
+  display: flex;
+  align-items: center;
+  gap: var(--ant-margin-xxs);
+  min-width: 0;
+  overflow: hidden;
+  font-size: var(--ant-font-size-sm);
+  color: var(--ant-color-text-tertiary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sess__rename {
+  flex: none;
+  align-self: center;
+  padding: var(--ant-padding-xxs);
+  border: var(--ant-line-width, 1px) solid transparent;
+  border-radius: var(--ant-border-radius-sm);
+  background: transparent;
+  color: var(--ant-color-text-tertiary);
+  font-size: var(--ant-font-size-sm);
+  cursor: pointer;
+}
+
+.sess__rename:hover {
+  border-color: var(--ant-color-border-secondary);
+  color: var(--ant-color-primary);
+}
+
+/* 删除入口平时不可见（不抢注意力），hover 或键盘 focus 时显现；无样式 hex，全走 token。 */
+.sess__delete {
+  flex: none;
+  align-self: center;
+  padding: var(--ant-padding-xxs);
+  border: var(--ant-line-width, 1px) solid transparent;
+  border-radius: var(--ant-border-radius-sm);
+  background: transparent;
+  color: var(--ant-color-text-tertiary);
+  font-size: var(--ant-font-size-sm);
+  cursor: pointer;
+  opacity: 0;
+}
+
+.sess__row:hover .sess__delete,
+.sess__delete:focus,
+.sess__delete:focus-visible {
+  opacity: 1;
+}
+
+.sess__delete:hover,
+.sess__delete:focus-visible {
+  border-color: var(--ant-color-error-border);
+  color: var(--ant-color-error);
+}
+
+.sess__delete:disabled {
+  cursor: not-allowed;
+}
+
+.side__head {
+  flex-wrap: wrap;
+  row-gap: var(--ant-margin-xxs);
+}
+
+.side__headRight {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--ant-margin-xxs);
+}
+
+.side__count {
+  white-space: nowrap;
+}
+
+.side__prune {
+  flex: none;
+}
+
+.side__retention {
+  display: block;
+}
+
+.side__turns {
+  flex: none;
+  border: var(--ant-line-width, 1px) solid var(--ant-color-border-secondary);
+  border-radius: var(--ant-border-radius);
+  background: var(--ant-color-bg-container);
+}
+
+.hl {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ant-margin-xxs);
+  max-height: 32vh;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.hl__item {
+  display: flex;
+  align-items: center;
+  gap: var(--ant-margin-xxs);
+  width: 100%;
+  padding: var(--ant-padding-xxs) var(--ant-padding-xs);
+  border: var(--ant-line-width, 1px) solid transparent;
+  border-radius: var(--ant-border-radius-sm);
+  background: transparent;
+  color: var(--ant-color-text);
+  font: inherit;
+  font-size: var(--ant-font-size-sm);
+  text-align: left;
+  cursor: pointer;
+}
+
+.hl__item:hover {
+  background: var(--ant-color-fill-secondary);
+}
+
+.hl__item.is-active,
+.hl__item.is-active:hover {
+  border-color: var(--ant-color-primary-border);
+  background: var(--ant-color-primary-bg);
+  color: var(--ant-color-primary);
+}
+
+.hl__index {
+  flex: none;
+  min-width: var(--ant-font-size-lg);
+  font-family: var(--ant-font-family-code, monospace);
+  color: var(--ant-color-text-tertiary);
+}
+
+.hl__prompt {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hl__state {
+  flex: none;
+  font-size: var(--ant-font-size-sm);
+  color: var(--ant-color-text-tertiary);
+}
+
+.hl__item[data-state="running"] .hl__state {
+  color: var(--ant-color-primary);
+}
+
+.hl__item[data-state="done"] .hl__state {
+  color: var(--ant-color-success);
+}
+
+.hl__item[data-state="error"] .hl__state {
+  color: var(--ant-color-error);
+}
+
+.hl__item[data-state="cancelled"] .hl__state {
+  color: var(--ant-color-warning);
+}
+
+.side__foot {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ant-margin-xxs);
+  margin-top: auto;
+  padding-top: var(--ant-padding-sm);
+  border-top: var(--ant-line-width, 1px) solid var(--ant-color-border-secondary);
+}
+
+.side__bar {
+  margin: 0;
+}
+
+.side__ctx {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rename {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ant-margin-sm);
+}
+
+.rename__error {
+  margin: 0;
+}
+
+.confirm {
+  display: block;
+}
+</style>

@@ -1,0 +1,5 @@
+{"ts_ms": 1, "event": "step_start", "call_id": "C-gsvi-20261123-010024", "step_id": "intro", "attempt": 1, "max_attempts": 1, "wait_for": "none", "timeout_ms": 5000, "retry": 0, "text": "您好，这里是智能外呼中心。占用您一分钟时间。"}
+{"ts_ms": 9221, "event": "step_audio_first", "call_id": "C-gsvi-20261123-010024", "step_id": "intro", "first_audio_ms": 9220, "tts_latency_ms": 9220, "index": 0, "bytes": 70892, "mime": "audio/wav", "cached": false}
+{"ts_ms": 9329, "event": "hangup", "call_id": "C-gsvi-20261123-010024", "step_id": "intro", "during": "playback", "at_ms": 100, "played_ms": 108}
+{"ts_ms": 9338, "event": "step_end", "call_id": "C-gsvi-20261123-010024", "step_id": "intro", "playback_ms": 108, "first_audio_ms": 9220, "attempts": 1, "digits_collected": [], "interrupted_digit": null, "interrupted_at_ms": 108, "matched_next": null, "terminal": "hung_up"}
+{"ts_ms": 9338, "event": "call_end", "call_id": "C-gsvi-20261123-010024", "outcome": "hung_up", "duration_ms": 9337, "digits": [], "steps": ["intro"], "first_audio_ms": 9220, "error": null}

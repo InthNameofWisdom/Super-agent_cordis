@@ -1,0 +1,20 @@
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  background: var(--ant-color-bg-layout, Canvas);
+  color: var(--ant-color-text, CanvasText);
+  font-family: var(--ant-font-family, system-ui, sans-serif);
+  font-size: var(--ant-font-size, 1rem);
+  line-height: var(--ant-line-height, 1.5);
+  color-scheme: light;
+}
+
+pre {
+  margin: 0;
+}

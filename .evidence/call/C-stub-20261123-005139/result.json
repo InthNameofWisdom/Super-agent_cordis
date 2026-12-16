@@ -1,0 +1,24 @@
+{
+  "call_id": "C-stub-20261123-005139",
+  "script_id": "C-hangup",
+  "started_at": "2026-11-22T16:51:39.922+00:00",
+  "ended_at": "2026-11-22T16:51:39.953+00:00",
+  "duration_ms": 31,
+  "first_audio_ms": 0,
+  "steps": [
+    {
+      "step_id": "intro",
+      "text": "您好，这里是智能外呼中心。占用您一分钟时间。",
+      "first_audio_ms": 0,
+      "playback_ms": 215,
+      "interrupted_digit": null,
+      "interrupted_at_ms": 215,
+      "digits_collected": [],
+      "matched_next": null,
+      "attempts": 1
+    }
+  ],
+  "digits": [],
+  "outcome": "hung_up",
+  "error": null
+}

@@ -1,0 +1,15 @@
+event: session
+data: {"session_id":"s-late","created":true}
+
+event: delta
+data: {"text":"正文"}
+
+event: done
+data: {"session_id":"s-late","stop_reason":"settled"}
+
+event: delta
+data: {"text":"不应出现"}
+
+event: heartbeat
+data: {"ts":1720000030}
+
