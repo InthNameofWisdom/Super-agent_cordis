@@ -239,7 +239,8 @@ describe("首屏输入卡片（DSH 那种大卡片形态）", () => {
   });
 
   it("卡片宽度只走 token：800px 上限 + lg×2 圆角 + 描边 + 轻阴影", () => {
-    const source = readFileSync(resolve(process.cwd(), "src/components/AgentPlayground.vue"), "utf8");
+    // 卡片的样式跟着 Composer.vue 走（M1 轻拆：空态卡片与会话态输入框共用同一个组件）。
+    const source = readFileSync(resolve(process.cwd(), "src/components/Composer.vue"), "utf8");
     const start = source.indexOf(".hero__composer {");
     expect(start).toBeGreaterThan(-1);
     const block = source.slice(start, source.indexOf("}", start));

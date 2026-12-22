@@ -13,9 +13,9 @@ import {
 } from "../src/lib/permission";
 
 /**
- * 契约 v1.8.3 §3.9「工作权限」的前端五件事：
- * 1) 首屏两档可选，选中 write 请求体才带 permission（read 省略，既有 body 断言不破）；
- * 2) chat 模式下控件禁用并强制 read（后端 chat + write 是 422，不能让用户点到再吃报错）；
+ * 契约 §3.9「工作权限」的前端五件事（三档 read / write / full）：
+ * 1) 首屏三档可选，选中 write/full 请求体才带 permission（read 省略，既有 body 断言不破）；
+ * 2) chat 模式下控件禁用并强制 read（后端 chat + write/full 都是 422，不能让用户点到再吃报错）；
  * 3) 会话开始后首屏消失，权限只剩只读文字（同会话换 permission 是 409）；
  * 4) 会话内权限来自 /sessions 的自己那一行，不沿用本地残留；
  * 5) 历史行缺 permission 一律按 read。
@@ -44,6 +44,18 @@ const sessionsPayload = {
       active: false,
       mode: "work",
       permission: "read",
+    },
+    {
+      // 三档里的最高档：full 会多挂 shell MCP。
+      session_id: "s-full",
+      title: "完全权限会话",
+      created_at: 1750000400,
+      updated_at: 1750000850,
+      message_count: 2,
+      session_file: "/x/full.jsonl",
+      active: false,
+      mode: "work",
+      permission: "full",
     },
     {
       // 契约 v1.8.3 之前写下的行：没有 permission 键。
@@ -196,16 +208,16 @@ async function submitPrompt(wrapper: Mounted["wrapper"], text: string): Promise<
   await flushPromises();
 }
 
-describe("首屏两档权限", () => {
-  it("空会话首屏有 read/write 两档，默认「仅可查看」并显示只读语义的说明句", async () => {
+describe("首屏三档权限", () => {
+  it("空会话首屏有 read/write/full 三档，默认「仅可查看」并显示只读语义的说明句", async () => {
     const { wrapper } = mountApp();
     await flushPromises();
 
-    // 权限 chip 在输入卡片的下行工具条里，点开是两个选项
+    // 权限 chip 在输入卡片的下行工具条里，点开是三个选项
     expect(permissionChip(wrapper).text()).toBe("仅可查看");
     const items = await openPermissionMenu(wrapper);
-    expect(items).toHaveLength(2);
-    expect(items.map((item) => item.textContent)).toEqual(["仅可查看", "工作区内修改"]);
+    expect(items).toHaveLength(3);
+    expect(items.map((item) => item.textContent)).toEqual(["仅可查看", "工作区内修改", "完全权限"]);
     expect(permissionChip(wrapper).attributes("aria-label")).toBe("工作权限");
     expect(permissionChip(wrapper).attributes("disabled")).toBeUndefined();
 
@@ -241,10 +253,11 @@ describe("首屏两档权限", () => {
     await flushPromises();
 
     const items = await openPermissionMenu(wrapper);
-    expect(items).toHaveLength(2);
+    expect(items).toHaveLength(3);
     // 选中项打勾（对勾是状态，不是另一套配色）
     expect(items[0]?.querySelector(".anticon-check")).not.toBeNull();
     expect(items[1]?.querySelector(".anticon-check")).toBeNull();
+    expect(items[2]?.querySelector(".anticon-check")).toBeNull();
 
     items[1]?.click();
     await flushPromises();
@@ -275,7 +288,7 @@ describe("首屏两档权限", () => {
 });
 
 describe("对话模式不写文件", () => {
-  it("chat 模式下权限 chip 禁用并显示「对话模式不写文件」", async () => {
+  it("chat 模式下权限 chip 禁用并显示「对话模式不写文件、不跑命令」", async () => {
     const { wrapper } = mountApp();
     await flushPromises();
 
@@ -377,28 +390,121 @@ describe("permission 字段契约（v1.8.3）", () => {
     expect(decodePermission("WRITE")).toBe("read");
     expect(decodePermission("admin")).toBe("read");
     expect(decodePermission("write")).toBe("write");
+    expect(decodePermission("full")).toBe("full");
 
     const decoded = decodeSessions({
       sessions: [
         { session_id: "a" },
         { session_id: "b", permission: "write" },
         { session_id: "c", permission: "nonsense" },
+        { session_id: "d", permission: "full" },
       ],
     });
     const byId = new Map(decoded?.sessions.map((entry) => [entry.session_id, entry.permission]));
     expect(byId.get("a")).toBe("read");
     expect(byId.get("b")).toBe("write");
     expect(byId.get("c")).toBe("read");
+    expect(byId.get("d")).toBe("full");
   });
 
-  it("两档文案固定：只有 read / write，没有第三档「完全权限」", () => {
-    expect(PERMISSION_OPTIONS.map((option) => option.value)).toEqual(["read", "write"]);
-    expect(PERMISSION_OPTIONS.map((option) => option.label)).toEqual(["仅可查看", "工作区内修改"]);
-    expect(PERMISSION_LABELS).toEqual({ read: "仅可查看", write: "工作区内修改" });
-    // 说明句照后端语义写：read 无写能力，write 的边界是仓库根
+  it("decodePermission 认第三档 full，大小写与其它坏值仍回落 read", () => {
+    expect(decodePermission("full")).toBe("full");
+    expect(decodePermission("FULL")).toBe("read");
+    expect(decodePermission("full ")).toBe("read");
+    expect(decodePermission("")).toBe("read");
+    expect(decodePermission(0)).toBe("read");
+    expect(decodePermission({ permission: "full" })).toBe("read");
+  });
+
+  it("三档文案固定：read / write / full，措辞照后端语义不美化", () => {
+    expect(PERMISSION_OPTIONS.map((option) => option.value)).toEqual(["read", "write", "full"]);
+    expect(PERMISSION_OPTIONS.map((option) => option.label)).toEqual(["仅可查看", "工作区内修改", "完全权限"]);
+    expect(PERMISSION_LABELS).toEqual({ read: "仅可查看", write: "工作区内修改", full: "完全权限" });
+    // 说明句照后端语义写：read 无写能力，write 的边界是仓库根，full 是 shell 且每条非白名单命令要确认
     expect(PERMISSION_HINTS.read).toContain("read / ls / grep / find / mcp");
     expect(PERMISSION_HINTS.write).toContain("fs_write / fs_edit");
     expect(PERMISSION_HINTS.write).toContain("仓库根");
-    expect(Object.keys(PERMISSION_LABELS)).toEqual(["read", "write"]);
+    expect(PERMISSION_HINTS.full).toContain("shell MCP");
+    expect(PERMISSION_HINTS.full).toContain("shell_run");
+    expect(PERMISSION_HINTS.full).toContain("PowerShell");
+    expect(PERMISSION_HINTS.full).toContain("bash");
+    expect(PERMISSION_HINTS.full).toContain("白名单");
+    expect(PERMISSION_HINTS.full).toContain("允许一次 / 拒绝");
+    expect(CHAT_PERMISSION_HINT).toBe("对话模式不写文件、不跑命令");
+    expect(Object.keys(PERMISSION_LABELS)).toEqual(["read", "write", "full"]);
+  });
+});
+
+describe("三档权限：完全权限（full）", () => {
+  it("选「完全权限」后请求体带 permission=full，chip 与说明句一起换", async () => {
+    const { wrapper, streams } = mountApp();
+    await flushPromises();
+
+    await pickPermission(wrapper, 2);
+
+    expect(permissionChip(wrapper).text()).toBe(PERMISSION_LABELS.full);
+    expect(permissionChip(wrapper).text()).toBe("完全权限");
+    expect(permissionChip(wrapper).attributes("data-permission")).toBe("full");
+    expect(wrapper.find(".hero").attributes("data-permission")).toBe("full");
+    expect(wrapper.find(".hero__permissionHint").text()).toBe(PERMISSION_HINTS.full);
+    expect(wrapper.find(".hero__permissionHint").attributes("data-permission")).toBe("full");
+
+    // 打勾跟着换到第三项（选中是状态，不是另一套配色）
+    const reopened = await openPermissionMenu(wrapper);
+    expect(reopened).toHaveLength(3);
+    expect(reopened[2]?.querySelector(".anticon-check")).not.toBeNull();
+
+    await submitPrompt(wrapper, "跑一下构建");
+    expect(streams[0]?.body.permission).toBe("full");
+  });
+
+  it("打开一条 full 历史会话：只读显示「完全权限」，权限控件不存在", async () => {
+    const { wrapper } = mountApp();
+    await flushPromises();
+
+    await wrapper.find('[data-session-id="s-full"]').trigger("click");
+    await flushPromises();
+
+    expect(wrapper.find(".hero").exists()).toBe(false);
+    expect(wrapper.find(".composer__permission").exists()).toBe(false);
+    expect(wrapper.find(".topbar__permissionTag").text()).toBe("完全权限");
+    expect(wrapper.find(".topbar__permissionTag").attributes("data-permission")).toBe("full");
+    expect(wrapper.find(".status__mode").text()).toBe("模式 执行 · 完全权限");
+    expect(wrapper.find(".status__mode").attributes("data-permission")).toBe("full");
+  });
+
+  it("full 会话的后续回合仍带 permission=full（来自 /sessions，不是本地残留）", async () => {
+    const { wrapper, streams } = mountApp();
+    await flushPromises();
+
+    await wrapper.find('[data-session-id="s-full"]').trigger("click");
+    await flushPromises();
+    await submitPrompt(wrapper, "继续跑命令");
+
+    expect(streams[0]?.body.session_id).toBe("s-full");
+    expect(streams[0]?.body.permission).toBe("full");
+  });
+
+  it("chat 模式下即使先选过「完全权限」，发出去的仍是 read 且 chip 写清原因", async () => {
+    const { wrapper, streams } = mountApp();
+    await flushPromises();
+
+    await pickPermission(wrapper, 2);
+    expect(wrapper.find(".hero").attributes("data-permission")).toBe("full");
+
+    await pickMode(wrapper, 0);
+    const chip = permissionChip(wrapper);
+    expect(wrapper.find(".status__mode").attributes("data-mode")).toBe("chat");
+    expect(chip.attributes("disabled")).toBeDefined();
+    expect(chip.text()).toBe(CHAT_PERMISSION_HINT);
+    expect(chip.text()).toBe("对话模式不写文件、不跑命令");
+    expect(chip.attributes("data-permission")).toBe("read");
+    expect(wrapper.find(".hero").attributes("data-permission")).toBe("read");
+    expect(wrapper.find(".hero__permissionHint").text()).toBe(CHAT_PERMISSION_HINT);
+    expect(wrapper.find(".hero__permissionHint").attributes("data-locked")).toBe("true");
+
+    await submitPrompt(wrapper, "只是聊聊");
+    expect(streams[0]?.body.mode).toBe("chat");
+    expect("permission" in (streams[0]?.body ?? {})).toBe(false);
   });
 });

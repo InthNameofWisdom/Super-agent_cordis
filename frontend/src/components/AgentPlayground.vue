@@ -1,32 +1,18 @@
 <script setup lang="ts">
-import { computed, h, nextTick, onBeforeUnmount, onMounted, reactive, ref } from "vue";
-import type { VNode } from "vue";
-import { Alert, Button, Drawer, Dropdown, Menu, Segmented, Tag, Typography } from "ant-design-vue";
-import type { MenuProps } from "ant-design-vue";
-import { Bubble, Prompts, Sender, ThoughtChain, Welcome } from "ant-design-x-vue";
-import {
-  ArrowUpOutlined,
-  BarChartOutlined,
-  CheckOutlined,
-  CloseOutlined,
-  DownOutlined,
-  EditOutlined,
-  EyeOutlined,
-  MenuOutlined,
-  PlusOutlined,
-  SendOutlined,
-  StopOutlined,
-  TeamOutlined,
-  ThunderboltOutlined,
-} from "@ant-design/icons-vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from "vue";
+import { Alert, Button, Drawer, Segmented, Tag, Typography } from "ant-design-vue";
+import { Prompts, Sender, Welcome } from "ant-design-x-vue";
+import { CloseOutlined, ThunderboltOutlined } from "@ant-design/icons-vue";
 import AgentsPanel from "./AgentsPanel.vue";
-import CallPanel from "./CallPanel.vue";
-import QuestionCard from "./QuestionCard.vue";
+import Composer from "./Composer.vue";
 import SideNav from "./SideNav.vue";
-import ToolStep from "./ToolStep.vue";
+import Timeline from "./Timeline.vue";
+import TopBar from "./TopBar.vue";
 import TracePanel from "./TracePanel.vue";
 import UsagePanel from "./UsagePanel.vue";
-import type { HealthState, TraceItem, TraceTurn, TurnHistoryItem, TurnStatus } from "../viewModels";
+import type { HealthState, TraceItem, TraceTurn, TurnHistoryItem } from "../viewModels";
+import type { CallBlock, QuestionBlock, ToolBlock, ToolState, Turn, TurnView } from "../lib/turnModel";
+import { buildRows } from "../lib/turnModel";
 import { summarizeAgents, upsertAgent } from "../lib/agents";
 import {
   DEFAULT_AGENT_MODE,
@@ -47,125 +33,28 @@ import {
   DEFAULT_AGENT_PERMISSION,
   PERMISSION_HINTS,
   PERMISSION_LABELS,
-  PERMISSION_OPTIONS,
   isAgentPermission,
 } from "../lib/permission";
 import type { AgentPermission } from "../lib/permission";
 import { isAskUserToolStart } from "../lib/question";
-import type { QuestionOutcome } from "../lib/question";
 import { streamAgent } from "../lib/sseClient";
 import { EMPTY_COMPACTION_TALLY, formatContext, formatCost, formatCount, tallyCompaction } from "../lib/usage";
 import type { CompactionTally } from "../lib/usage";
-import { HISTORY_GONE_COPY, fetchMessages, fetchSessionState, fetchSessions, isHistoryGone } from "../lib/sessions";
+import { fetchMessages, fetchSessionState, fetchSessions, isHistoryGone } from "../lib/sessions";
 import type { HistoryMessage, MessagesSnapshot, SessionEntry, SessionStateSnapshot } from "../lib/sessions";
 import type { AgentEvent, AgentInfo, AgentMode, QuestionData, SessionStats } from "../types";
 
 type Phase = "idle" | "streaming" | "done" | "error" | "cancelled";
-type ToolState = "running" | "done" | "error";
 
-interface TextBlock {
-  kind: "text";
-  key: string;
-  text: string;
-}
-interface ReasoningBlock {
-  kind: "reasoning";
-  key: string;
-  text: string;
-}
-interface ToolBlock {
-  kind: "tool";
-  key: string;
-  toolId: string;
-  name: string;
-  args: Record<string, unknown>;
-  state: ToolState;
-  preview: string;
-}
-interface ErrorBlock {
-  kind: "error";
-  key: string;
-  code: string;
-  message: string;
-}
-/** 契约 v1.3 §3.3：提问卡片替代 mcp/ask_user 那一对工具卡，形状按 question_id 去重。 */
-interface QuestionBlock {
-  kind: "question";
-  key: string;
-  question: QuestionData;
-  outcome: QuestionOutcome;
-  detail: string;
-}
-/** 契约 v1.6.1 §3.7：历史回放里的工具结果，只读、可折叠，不进 ThoughtChain 状态机。 */
-interface ToolResultBlock {
-  kind: "toolResult";
-  key: string;
-  name: string;
-  isError: boolean;
-  text: string;
-}
-/** 契约 §3.9：一次外呼是一块，块内按到达顺序放通话轮次（文字与音频）。 */
-interface CallBlock {
-  kind: "call";
-  key: string;
-  call: CallView;
-}
-type Block = TextBlock | ReasoningBlock | ToolBlock | ToolResultBlock | ErrorBlock | QuestionBlock | CallBlock;
-
-interface Turn {
-  key: string;
-  prompt: string;
-  blocks: Block[];
-  /** done/error/abort 之后置 true：未回答的提问据此标成"本轮已结束，未回答"。 */
-  ended: boolean;
-  /** 左栏回合历史用它标注终态：同一份数据，不另建状态。 */
-  status: TurnStatus;
-}
-
-/**
- * 渲染行：连续的 tool 块合并成一条 ThoughtChain（多步执行），
- * 其余块保持原始顺序。行只是视图，状态机仍然写在 blocks 上（一份数据）。
- */
-type Row =
-  | { kind: "text"; key: string; block: TextBlock | ReasoningBlock }
-  | { kind: "chain"; key: string; items: ToolBlock[] }
-  | { kind: "question"; key: string; block: QuestionBlock }
-  | { kind: "toolResult"; key: string; block: ToolResultBlock }
-  | { kind: "call"; key: string; block: CallBlock }
-  | { kind: "error"; key: string; block: ErrorBlock };
-
-interface TurnView {
-  key: string;
-  prompt: string;
-  ended: boolean;
-  rows: Row[];
-  /** 这一回合的工具步骤数（历史回放要给出"用了几次工具"，不只画卡片）。 */
-  toolSteps: number;
-}
-
-/** ThoughtChain 的一项：状态交给链去画图标，内容用我们自己的工具卡。 */
-interface ChainItem {
-  key: string;
-  status: "loading" | "success" | "error";
-  content: VNode;
-}
+/* 回合 / 块 / 渲染行的类型与 buildRows / chainItems 都在 lib/turnModel.ts：
+   Timeline 也要用同一份，放父组件里会逼展示组件反向依赖它。 */
 
 const API_BASE = (import.meta.env.VITE_API_BASE ?? "").replace(/\/+$/, "");
 const CANCELLED_RESET_MS = 900;
 /** 通话计时的刷新间隔：半秒足够，且不会让 DOM 每秒抖两次。 */
 const CLOCK_TICK_MS = 500;
-/**
- * 输入框高度：一行按 antd 的 control-height-lg（40px）算，首屏三行（120px）、会话坞两行（80px）。
- * 高度靠内联 min-height 钉住（autoSize 只在内容超过它时才继续长，最多 8 行）——
- * 不交给 autoSize 的 minRows：它会把 min-height 改写成"行高 × 行数"的内联值，压掉这里的下限。
- */
-const COMPOSER_LINE_PX = 40;
-const HERO_MIN_ROWS = 3;
-const DOCK_MIN_ROWS = 2;
-const COMPOSER_AUTO_SIZE = { maxRows: 8 };
-const DOCK_AUTO_SIZE = { maxRows: 8 };
-const HERO_INPUT_STYLES = { input: { minHeight: `${COMPOSER_LINE_PX * HERO_MIN_ROWS}px` } };
-const DOCK_INPUT_STYLES = { input: { minHeight: `${COMPOSER_LINE_PX * DOCK_MIN_ROWS}px` } };
+/* 输入框高度（120px 首屏 / 80px 底部坞）与 autoSize 都归 Composer.vue：
+   两处输入共用同一个组件，行高与下限只在那里写一次。 */
 
 const QUICK_PROMPTS: { key: string; label: string; description: string }[] = [
   { key: "files", label: "列出当前目录的文件", description: "最小的一次工具调用" },
@@ -329,14 +218,6 @@ const permissionLockHint = computed(() => (chatMode.value ? CHAT_PERMISSION_LOCK
  * 因为那时候它不是"当前档位"而是"为什么不给选"。
  */
 const permissionChipLabel = computed(() => (chatMode.value ? CHAT_PERMISSION_HINT : permissionLabel.value));
-/** 权限 chip 的菜单：两档，当前档位打勾（选中是状态，所以用对勾而不是另一套配色）。 */
-const permissionMenuItems = computed<MenuProps["items"]>(() =>
-  PERMISSION_OPTIONS.map((option) => ({
-    key: option.value,
-    label: option.label,
-    icon: option.value === effectivePermission.value ? h(CheckOutlined) : undefined,
-  })),
-);
 /** 「+」是真实按钮：点一下给出「暂未实现」的提示，不做点了没反应的假按钮。 */
 const plusNotice = ref(false);
 function togglePlusNotice(): void {
@@ -369,47 +250,6 @@ const currentSessionActive = computed<boolean | null>(() => {
   const entry = sessions.value.find((item) => item.session_id === id);
   return entry ? entry.active : null;
 });
-
-function buildRows(turn: Turn): Row[] {
-  const rows: Row[] = [];
-  for (const block of turn.blocks) {
-    if (block.kind === "tool") {
-      const last = rows[rows.length - 1];
-      if (last && last.kind === "chain") {
-        last.items.push(block);
-        continue;
-      }
-      rows.push({ kind: "chain", key: block.key, items: [block] });
-      continue;
-    }
-    if (block.kind === "text" || block.kind === "reasoning") {
-      rows.push({ kind: "text", key: block.key, block });
-      continue;
-    }
-    if (block.kind === "question") {
-      rows.push({ kind: "question", key: block.key, block });
-      continue;
-    }
-    if (block.kind === "toolResult") {
-      rows.push({ kind: "toolResult", key: block.key, block });
-      continue;
-    }
-    if (block.kind === "call") {
-      rows.push({ kind: "call", key: block.key, block });
-      continue;
-    }
-    rows.push({ kind: "error", key: block.key, block });
-  }
-  return rows;
-}
-
-function chainItems(items: ToolBlock[]): ChainItem[] {
-  return items.map((item) => ({
-    key: item.key,
-    status: item.state === "running" ? "loading" : item.state === "done" ? "success" : "error",
-    content: h(ToolStep, { name: item.name, args: item.args, state: item.state, preview: item.preview }),
-  }));
-}
 
 const clip = (text: string, max: number): string => (text.length > max ? `${text.slice(0, max)}…` : text);
 
@@ -965,12 +805,6 @@ function changePermission(value: string | number): void {
   permission.value = value;
 }
 
-/** Dropdown 菜单回传的是 key 字符串，落到 changePermission 之前先把坏值挡掉。 */
-const onPermissionMenuClick: MenuProps["onClick"] = (info) => {
-  const key = String(info.key);
-  if (isAgentPermission(key)) changePermission(key);
-};
-
 /** 输入框里的草稿属于哪条会话就用哪条：切会话 / 新建会话一律清掉，避免草稿串到别的会话。 */
 function clearComposer(): void {
   prompt.value = "";
@@ -1190,150 +1024,52 @@ onBeforeUnmount(() => {
     </aside>
 
     <section class="layout__main">
-      <header class="topbar">
-        <Button class="topbar__menu" type="text" aria-label="打开会话侧栏" @click="navOpen = true">
-          <template #icon><MenuOutlined /></template>
-        </Button>
-        <div class="topbar__head">
-          <Tag class="pill" :data-phase="phase" :bordered="false">{{ statusLabel }}</Tag>
-          <Tag v-if="modelLabel" class="model" :bordered="false">{{ modelLabel }}</Tag>
-          <!--
-            顶栏不再放模式切换控件：选模式是「开新会话」的动作，放在空会话首屏正中更显眼。
-            这里只留一枚极小的只读文字，会话中也能随时看到自己是哪种模式；交互边界交给首屏。
-          -->
-          <Tag class="topbar__modeTag" :bordered="false" :data-mode="mode" :title="modeLocked ? modeLockHint : undefined">
-            模式 {{ modeLabel }}
-          </Tag>
-          <!--
-            会话内只读的权限文字：和模式并列，一组字而不是控件——会话建立后权限同样不可改（后端 409）。
-          -->
-          <Tag
-            class="topbar__permissionTag"
-            :bordered="false"
-            :data-permission="effectivePermission"
-            :title="permissionLockHint"
-          >
-            {{ permissionLabel }}
-          </Tag>
-        </div>
-        <span class="spacer"></span>
-        <Segmented class="topbar__tabs" :value="tab" :options="TAB_OPTIONS" @change="switchTab" />
-        <Button
-          v-if="hasTools"
-          class="topbar__entry"
-          :type="panelOpen && panelFocus === 'agents' ? 'primary' : 'default'"
-          @click="openPanel('agents')"
-        >
-          <template #icon><TeamOutlined /></template>
-          子智能体
-          <Tag v-if="agentsLimit > 0" class="topbar__entryBadge" :bordered="false">
-            {{ agentsRunningLabel }}/{{ agentsLimit }}
-          </Tag>
-        </Button>
-        <Button class="topbar__entry" :type="panelOpen && panelFocus === 'usage' ? 'primary' : 'default'" @click="openPanel('usage')">
-          <template #icon><BarChartOutlined /></template>
-          用量与上下文
-        </Button>
-        <Button danger :disabled="!isStreaming" @click="cancel">
-          <template #icon><StopOutlined /></template>
-          取消
-        </Button>
-      </header>
+      <!-- 顶栏：状态灯 / 模式·权限只读 Tag / 模型徽标 / 面板入口 / 设置入口，状态全在本组件。 -->
+      <TopBar
+        :phase="phase"
+        :status-label="statusLabel"
+        :model-label="modelLabel"
+        :mode="mode"
+        :mode-label="modeLabel"
+        :mode-locked="modeLocked"
+        :mode-lock-hint="modeLockHint"
+        :permission="effectivePermission"
+        :permission-label="permissionLabel"
+        :permission-lock-hint="permissionLockHint"
+        :tab="tab"
+        :tab-options="TAB_OPTIONS"
+        :has-tools="hasTools"
+        :agents-limit="agentsLimit"
+        :agents-running-label="agentsRunningLabel"
+        :panel-open="panelOpen"
+        :panel-focus="panelFocus"
+        :streaming="isStreaming"
+        @open-nav="navOpen = true"
+        @switch-tab="switchTab"
+        @open-panel="openPanel"
+        @cancel="cancel"
+      />
 
       <div ref="scrollerRef" class="layout__scroll" :class="{ 'layout__scroll--centered': isEmpty }">
         <div class="column">
           <div v-show="tab === 'chat'" class="pane">
-            <!-- 切换中先给骨架：不要先闪一下空页（那会被读成"会话被重置了"）。 -->
-            <div v-if="switching" class="historyloading" data-testid="history-loading" aria-live="polite">
-              <span class="historyloading__bar"></span>
-              <span class="historyloading__bar historyloading__bar--short"></span>
-              <span class="historyloading__text">加载中…</span>
-            </div>
-            <!-- 记录已不在磁盘上：只读空态，绝不是"新会话首屏"。 -->
-            <div v-else-if="historyMissing" class="historymissing" data-testid="history-missing">
-              <Typography.Text class="historymissing__title" strong>没有可回放的历史</Typography.Text>
-              <Typography.Text class="historymissing__body" type="secondary">
-                {{ HISTORY_GONE_COPY }}
-              </Typography.Text>
-              <Typography.Text class="historymissing__hint" type="secondary">
-                会话 id 仍是 {{ sessionId }}：这条会话仍然可以继续对话，只是本地磁盘上已经没有它的旧记录了。
-              </Typography.Text>
-            </div>
-            <ol v-else-if="turnViews.length" class="thread">
-              <li
-                v-for="view in turnViews"
-                :key="view.key"
-                class="turn"
-                :data-turn="view.key"
-                :data-tool-steps="view.toolSteps"
-              >
-                <Bubble v-if="view.prompt" class="turn__prompt" placement="end">
-                  <template #content>
-                    <p class="turn__promptText">{{ view.prompt }}</p>
-                  </template>
-                </Bubble>
-
-                <!-- 历史回放的"用了几次工具"：一行实数，替代可交互的工具卡细节。 -->
-                <Typography.Text v-if="view.toolSteps" class="turn__tools" type="secondary">
-                  {{ view.toolSteps }} 个工具步骤
-                </Typography.Text>
-
-                <div class="turn__blocks">
-                  <template v-for="row in view.rows" :key="row.key">
-                    <Bubble v-if="row.kind === 'text'" class="block" placement="start" variant="borderless">
-                      <template #content>
-                        <pre v-if="row.block.kind === 'text'" class="text">{{ row.block.text }}</pre>
-                        <pre v-else class="reasoning">{{ row.block.text }}</pre>
-                      </template>
-                    </Bubble>
-                    <ThoughtChain v-else-if="row.kind === 'chain'" class="chain" :items="chainItems(row.items)" />
-                    <QuestionCard
-                      v-else-if="row.kind === 'question'"
-                      :question="row.block.question"
-                      :session-id="sessionId"
-                      :api-base="API_BASE"
-                      :outcome="row.block.outcome"
-                      :detail="row.block.detail"
-                      :turn-ended="view.ended"
-                      :mode="mode"
-                      @answered="answerQuestion(row.block, $event)"
-                      @failed="failQuestion(row.block, $event)"
-                    />
-                    <details
-                      v-else-if="row.kind === 'toolResult'"
-                      class="toolresult"
-                      :data-tone="row.block.isError ? 'err' : 'ok'"
-                    >
-                      <summary class="toolresult__head">
-                        <span class="toolresult__title">
-                          {{ row.block.name ? `工具结果 · ${row.block.name}` : "工具结果" }}
-                        </span>
-                        <span class="toolresult__meta">{{ row.block.text.length }} 字符</span>
-                      </summary>
-                      <pre class="toolresult__body">{{ row.block.text }}</pre>
-                    </details>
-                    <CallPanel
-                      v-else-if="row.kind === 'call'"
-                      class="block"
-                      :call="row.block.call"
-                      :api-base="API_BASE"
-                      :now="clock"
-                    />
-                    <Alert
-                      v-else
-                      class="block__error"
-                      type="error"
-                      show-icon
-                      :message="`[${row.block.code}] ${row.block.message}`"
-                    />
-                  </template>
-                </div>
-
-                <Typography.Text v-if="!view.rows.length && isStreaming" class="waiting" type="secondary">
-                  等待首包…
-                </Typography.Text>
-              </li>
-            </ol>
+            <!--
+              时间线（回合 / 工具步骤计数 / 切换骨架 / 记录已丢失空态）。
+              空会话时整块让位给首屏 hero：两者互斥，同一时刻只有一份视图。
+            -->
+            <Timeline
+              v-if="!isEmpty"
+              :turns="turnViews"
+              :loading="switching"
+              :history-missing="historyMissing"
+              :session-id="sessionId"
+              :mode="mode"
+              :api-base="API_BASE"
+              :now="clock"
+              :streaming="isStreaming"
+              @answer-question="answerQuestion"
+              @fail-question="failQuestion"
+            />
 
             <div v-else class="empty hero" :data-mode="mode" :data-permission="effectivePermission">
               <Welcome
@@ -1375,88 +1111,25 @@ onBeforeUnmount(() => {
                 卡片本身只改形态（宽卡片 + 上行输入 / 下行工具条），提交逻辑仍是同一份 send。
                 状态与提交逻辑跟会话态完全同一份（prompt、canSend、send），任一时刻 DOM 里只有一个 textarea。
               -->
-              <form class="composer hero__composer" @submit.prevent="send">
-                <Sender
-                  v-model:value="prompt"
-                  class="composer__sender"
-                  :disabled="isStreaming"
-                  :suffix="false"
-                  :auto-size="COMPOSER_AUTO_SIZE"
-                  :styles="HERO_INPUT_STYLES"
-                  placeholder="描述你想要构建的内容，/ 调用指令，@ 文件或对话"
-                  @submit="send"
-                >
-                  <!-- 下行工具条：左边是「+」和权限 chip，右边是模式 / 模型 chip 和圆形发送按钮。 -->
-                  <template #footer>
-                    <div class="composer__tools">
-                      <div class="composer__toolsMain">
-                        <Button
-                          class="composer__plus"
-                          shape="circle"
-                          type="text"
-                          aria-label="添加附件或引用"
-                          title="暂未实现：附件与 @ 引用"
-                          @click="togglePlusNotice"
-                        >
-                          <template #icon><PlusOutlined /></template>
-                        </Button>
-                        <!--
-                          权限 chip：点开 Dropdown 选两档（当前档位打勾）。
-                          chat 模式下面板禁用并钉死 read（后端 chat + write 是 422），chip 跟着禁用并写清原因。
-                        -->
-                        <Dropdown
-                          :disabled="permissionLocked"
-                          :trigger="['click']"
-                          placement="topLeft"
-                          overlay-class-name="composer__permissionOverlay"
-                        >
-                          <button
-                            type="button"
-                            class="composer__chip composer__permission"
-                            :disabled="permissionLocked"
-                            :title="permissionLockHint"
-                            :data-permission="effectivePermission"
-                            aria-label="工作权限"
-                            aria-haspopup="menu"
-                          >
-                            <EditOutlined v-if="effectivePermission === 'write'" class="composer__chipIcon" />
-                            <EyeOutlined v-else class="composer__chipIcon" />
-                            <span class="composer__chipText">{{ permissionChipLabel }}</span>
-                            <DownOutlined class="composer__chipCaret" />
-                          </button>
-                          <template #overlay>
-                            <Menu
-                              class="composer__permissionMenu"
-                              :items="permissionMenuItems"
-                              :selected-keys="[effectivePermission]"
-                              @click="onPermissionMenuClick"
-                            />
-                          </template>
-                        </Dropdown>
-                      </div>
-                      <div class="composer__toolsSide">
-                        <!-- 模式在 hero 的胶囊里选，这里只读显示当前档位，不再放第二个可点的入口。 -->
-                        <span class="composer__chip composer__mode" :data-mode="mode">{{ modeLabel }}</span>
-                        <span v-if="modelLabel" class="composer__chip composer__model">{{ modelLabel }}</span>
-                        <Button
-                          class="composer__send"
-                          shape="circle"
-                          type="primary"
-                          html-type="submit"
-                          :disabled="!canSend"
-                          :loading="isStreaming"
-                          aria-label="发送"
-                        >
-                          <template #icon><ArrowUpOutlined /></template>
-                        </Button>
-                      </div>
-                    </div>
-                  </template>
-                </Sender>
-                <Typography.Text v-if="plusNotice" class="composer__notice" type="secondary" aria-live="polite">
-                  「+」暂未实现：附件与 @ 引用会在后续版本接上；现在可以直接把内容写进输入框。
-                </Typography.Text>
-              </form>
+              <Composer
+                v-model:value="prompt"
+                variant="hero"
+                :streaming="isStreaming"
+                :can-send="canSend"
+                :mode="mode"
+                :mode-label="modeLabel"
+                :permission="effectivePermission"
+                :permission-label="permissionLabel"
+                :permission-chip-label="permissionChipLabel"
+                :permission-locked="permissionLocked"
+                :permission-lock-hint="permissionLockHint"
+                :model-label="modelLabel"
+                :plus-notice="plusNotice"
+                placeholder="描述你想要构建的内容，/ 调用指令，@ 文件或对话"
+                @send="send"
+                @perm-change="changePermission"
+                @toggle-plus="togglePlusNotice"
+              />
               <Prompts :items="QUICK_ITEMS" :wrap="true" @item-click="useQuickPrompt" />
             </div>
           </div>
@@ -1479,24 +1152,24 @@ onBeforeUnmount(() => {
           <Alert v-if="pendingQuestions.length" class="asking" type="info" :message="askingText" show-icon />
 
           <!-- 会话态（有回合）才在底部固定坞里放输入框；空会话首屏的那一个在 hero 里。 -->
-          <form v-if="!isEmpty" class="composer" @submit.prevent="send">
-            <Sender
-              v-model:value="prompt"
-              class="composer__input"
-              :disabled="isStreaming"
-              :auto-size="DOCK_AUTO_SIZE"
-              :styles="DOCK_INPUT_STYLES"
-              placeholder="输入任务，例如：列出当前目录的文件"
-              @submit="send"
-            >
-              <template #suffix>
-                <Button type="primary" html-type="submit" :disabled="!canSend" :loading="isStreaming">
-                  <template #icon><SendOutlined /></template>
-                  发送
-                </Button>
-              </template>
-            </Sender>
-          </form>
+          <Composer
+            v-if="!isEmpty"
+            v-model:value="prompt"
+            variant="dock"
+            :streaming="isStreaming"
+            :can-send="canSend"
+            :mode="mode"
+            :mode-label="modeLabel"
+            :permission="effectivePermission"
+            :permission-label="permissionLabel"
+            :permission-chip-label="permissionChipLabel"
+            :permission-locked="permissionLocked"
+            :permission-lock-hint="permissionLockHint"
+            :model-label="modelLabel"
+            placeholder="输入任务，例如：列出当前目录的文件"
+            @send="send"
+            @perm-change="changePermission"
+          />
 
           <div v-if="isStreaming" class="steer">
             <Sender
@@ -1629,7 +1302,7 @@ onBeforeUnmount(() => {
   grid-template-columns: 260px minmax(0, 1fr);
   height: 100vh;
   overflow: hidden;
-  background: var(--ant-color-bg-layout);
+  background: var(--sa-surface, var(--ant-color-bg-layout));
   color: var(--ant-color-text);
 }
 
@@ -1637,7 +1310,7 @@ onBeforeUnmount(() => {
   min-height: 0;
   overflow-y: auto;
   border-right: var(--ant-line-width, 1px) solid var(--ant-color-border-secondary);
-  background: var(--ant-color-bg-layout);
+  background: var(--sa-surface, var(--ant-color-bg-layout));
 }
 
 .layout__main {
@@ -1685,115 +1358,6 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: var(--ant-margin-md);
-}
-
-.topbar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--ant-margin-xs);
-  padding: var(--ant-padding-xs) var(--ant-padding);
-  border-bottom: var(--ant-line-width, 1px) solid var(--ant-color-border-secondary);
-  background: var(--ant-color-bg-container);
-}
-
-.topbar__menu {
-  display: none;
-}
-
-.topbar__head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--ant-margin-xs);
-  min-width: 0;
-}
-
-.topbar__title {
-  font-size: var(--ant-font-size-lg);
-}
-
-.topbar__tabs,
-.topbar__entry {
-  flex: none;
-}
-
-/* 顶栏那枚极小的只读模式文字：和状态标签同字号，弱化成辅助信息而不是控件。 */
-.topbar__modeTag {
-  flex: none;
-  margin: 0;
-  font-size: var(--ant-font-size-sm);
-  color: var(--ant-color-text-secondary);
-  background: var(--ant-color-fill-secondary);
-}
-
-/* 会话内的权限只读文字：与模式标签同字号同底色，看成一组信息，而不是多出来一个控件。 */
-.topbar__permissionTag {
-  flex: none;
-  margin: 0;
-  font-size: var(--ant-font-size-sm);
-  color: var(--ant-color-text-secondary);
-  background: var(--ant-color-fill-secondary);
-}
-
-/* write 是"多了一档写能力"，用主色底提示它比只读多挂了一个服务器（仍是只读文字，不可点）。 */
-.topbar__permissionTag[data-permission="write"] {
-  color: var(--ant-color-primary);
-  background: var(--ant-color-primary-bg);
-}
-
-.topbar__entryBadge {
-  margin: 0 0 0 var(--ant-margin-xxs);
-  padding: 0 var(--ant-padding-xxs);
-  font-size: var(--ant-font-size-sm);
-  color: var(--ant-color-primary);
-  background: var(--ant-color-primary-bg);
-}
-
-.spacer {
-  flex: 1;
-}
-
-.pill,
-.model,
-.badge {
-  margin: 0;
-  font-size: var(--ant-font-size-sm);
-}
-
-.pill {
-  color: var(--ant-color-text-secondary);
-  background: var(--ant-color-fill-secondary);
-}
-
-.pill[data-phase="streaming"] {
-  color: var(--ant-color-primary);
-  background: var(--ant-color-primary-bg);
-}
-
-.pill[data-phase="done"] {
-  color: var(--ant-color-success);
-  background: var(--ant-color-success-bg);
-}
-
-.pill[data-phase="error"] {
-  color: var(--ant-color-error);
-  background: var(--ant-color-error-bg);
-}
-
-.pill[data-phase="cancelled"] {
-  color: var(--ant-color-warning);
-  background: var(--ant-color-warning-bg);
-}
-
-.model {
-  color: var(--ant-color-primary);
-  background: var(--ant-color-primary-bg);
-}
-
-.badge {
-  color: var(--ant-color-text-secondary);
-  background: var(--ant-color-fill-secondary);
 }
 
 /* 抽屉：常驻容器 + visibility/transform 切换；关闭时内容不可聚焦、不可点击。 */
@@ -1941,7 +1505,6 @@ onBeforeUnmount(() => {
   font-family: var(--ant-font-family-code, monospace);
 }
 
-.composer,
 .steer {
   display: flex;
   flex-direction: column;
@@ -1980,168 +1543,6 @@ onBeforeUnmount(() => {
   margin-left: auto;
 }
 
-.thread {
-  display: flex;
-  flex-direction: column;
-  gap: var(--ant-margin-lg);
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
-.turn {
-  display: flex;
-  flex-direction: column;
-  gap: var(--ant-margin-sm);
-  scroll-margin-top: var(--ant-margin-md);
-}
-
-.turn__promptText {
-  margin: 0;
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
-.turn__blocks {
-  display: flex;
-  flex-direction: column;
-  gap: var(--ant-margin-sm);
-}
-
-/* 历史回放的工具步骤计数：一行次要小字，跟助手气泡左对齐，不抢正文。 */
-.turn__tools {
-  align-self: flex-start;
-  font-size: var(--ant-font-size-sm);
-}
-
-/* 切换会话中的骨架：两条占位条 + 「加载中…」，只占位不承诺内容。 */
-.historyloading {
-  display: flex;
-  flex-direction: column;
-  gap: var(--ant-margin-sm);
-  width: 100%;
-}
-
-.historyloading__bar {
-  height: var(--ant-control-height-sm, var(--ant-control-height));
-  border-radius: var(--ant-border-radius);
-  background: var(--ant-color-fill-secondary);
-}
-
-.historyloading__bar--short {
-  width: 60%;
-}
-
-.historyloading__text {
-  color: var(--ant-color-text-secondary);
-  font-size: var(--ant-font-size-sm);
-}
-
-/* 记录已不在磁盘上：一张安静的说明卡，明确"没有可回放的历史"，不冒充首屏。 */
-.historymissing {
-  display: flex;
-  flex-direction: column;
-  gap: var(--ant-margin-xxs);
-  padding: var(--ant-padding-lg);
-  border: var(--ant-line-width, 1px) solid var(--ant-color-border-secondary);
-  border-radius: var(--ant-border-radius-lg, var(--ant-border-radius));
-  background: var(--ant-color-bg-container);
-}
-
-.historymissing__title,
-.historymissing__body,
-.historymissing__hint {
-  margin: 0;
-}
-
-.historymissing__hint {
-  font-size: var(--ant-font-size-sm);
-}
-
-.block {
-  max-width: 100%;
-}
-
-.text,
-.reasoning {
-  margin: 0;
-  font-family: inherit;
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
-.reasoning {
-  font-size: var(--ant-font-size-sm);
-  font-style: italic;
-  color: var(--ant-color-text-secondary);
-}
-
-.chain {
-  margin: 0;
-}
-
-/* ThoughtChain 的内容盒默认按内容收缩，这里让它铺满整行，工具卡才不吃挤。 */
-.chain :deep(.ant-thought-chain-node) {
-  align-items: stretch;
-}
-
-.chain :deep(.ant-thought-chain-node-box) {
-  flex: 1 1 auto;
-  width: 100%;
-  min-width: 0;
-}
-
-.block__error,
-.waiting {
-  margin: 0;
-  font-size: var(--ant-font-size-sm);
-}
-
-/* 历史回放的工具结果：等宽、可折叠、只读（没有按钮、没有 hover 态）。 */
-.toolresult {
-  padding: var(--ant-padding-xs) var(--ant-padding-sm);
-  border: var(--ant-line-width, 1px) solid var(--ant-color-border-secondary);
-  border-radius: var(--ant-border-radius);
-  background: var(--ant-color-bg-container);
-}
-
-.toolresult[data-tone="err"] {
-  border-color: var(--ant-color-error-border);
-}
-
-.toolresult__head {
-  display: flex;
-  align-items: center;
-  gap: var(--ant-margin-xs);
-  font-size: var(--ant-font-size-sm);
-  color: var(--ant-color-text-secondary);
-}
-
-.toolresult[data-tone="err"] .toolresult__head {
-  color: var(--ant-color-error);
-}
-
-.toolresult__title {
-  font-family: var(--ant-font-family-code, monospace);
-}
-
-.toolresult__meta {
-  margin-left: auto;
-  font-size: var(--ant-font-size-sm);
-  color: var(--ant-color-text-tertiary);
-}
-
-.toolresult__body {
-  overflow: auto;
-  max-height: 16rem;
-  margin: var(--ant-margin-xxs) 0 0;
-  font-family: var(--ant-font-family-code, monospace);
-  font-size: var(--ant-font-size-sm);
-  color: var(--ant-color-text);
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
 .empty {
   display: flex;
   flex-direction: column;
@@ -2163,131 +1564,6 @@ onBeforeUnmount(() => {
 .layout__scroll--centered .column {
   width: 100%;
   max-width: 960px;
-}
-
-.hero__composer {
-  display: flex;
-  flex-direction: column;
-  gap: var(--ant-margin-xxs);
-  width: 100%;
-  max-width: 800px;
-  padding: var(--ant-padding) var(--ant-padding) var(--ant-padding-xs);
-  border: var(--ant-line-width, 1px) solid var(--ant-color-border-secondary);
-  border-radius: calc(var(--ant-border-radius-lg, var(--ant-border-radius)) * 2);
-  background: var(--ant-color-bg-container);
-  box-shadow: var(--ant-box-shadow-tertiary);
-  text-align: left;
-}
-
-/* 卡片里的 Sender 只留输入区：内层不再自带描边和灰底，卡片本身才是那层壳。 */
-.hero__composer :deep(.ant-sender) {
-  padding: 0;
-  border: 0;
-  background: transparent;
-  box-shadow: none;
-}
-
-.hero__composer :deep(.ant-sender-content) {
-  padding: 0;
-}
-
-/*
- * 上行：大号 placeholder 的输入区，没有边框。
- * 最小高度（三行）由 HERO_INPUT_STYLES 的内联 min-height 定，autoSize 上限 8 行 ——
- * 这里只管排版，避免同一件事两处写死。
- */
-.hero__composer :deep(.ant-sender-content textarea.ant-sender-input) {
-  padding: 0;
-  font-size: var(--ant-font-size-lg, var(--ant-font-size));
-}
-
-.hero__composer :deep(textarea::placeholder) {
-  color: var(--ant-color-text-placeholder);
-}
-
-/* 下行工具条：左「+」+ 权限 chip，右 模式 / 模型 chip + 圆形发送。 */
-.composer__tools {
-  display: flex;
-  align-items: center;
-  gap: var(--ant-margin-xs);
-  padding-top: var(--ant-padding-xxs);
-}
-
-.composer__toolsMain,
-.composer__toolsSide {
-  display: flex;
-  min-width: 0;
-  align-items: center;
-  gap: var(--ant-margin-xxs);
-}
-
-.composer__toolsSide {
-  margin-left: auto;
-}
-
-/* chip 一律走 token：描边、圆角、次要文字色，小一号字。 */
-.composer__chip {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--ant-margin-xxs);
-  overflow: hidden;
-  max-width: 100%;
-  height: var(--ant-control-height);
-  padding: 0 var(--ant-padding-xs);
-  border: var(--ant-line-width, 1px) solid var(--ant-color-border-secondary);
-  border-radius: var(--ant-border-radius-sm, var(--ant-border-radius));
-  background: transparent;
-  color: var(--ant-color-text-secondary);
-  font-family: inherit;
-  font-size: var(--ant-font-size-sm);
-  line-height: 1;
-  white-space: nowrap;
-}
-
-/* 权限 chip 可点：hover 才给底色，禁用时只压暗、不换配色。 */
-.composer__permission {
-  cursor: pointer;
-}
-
-.composer__permission:hover:not(:disabled) {
-  background: var(--ant-color-fill-tertiary);
-}
-
-.composer__permission:disabled {
-  cursor: not-allowed;
-  color: var(--ant-color-text-disabled);
-}
-
-.composer__chipText {
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.composer__chipIcon,
-.composer__chipCaret {
-  flex: none;
-  font-size: var(--ant-font-size-sm);
-}
-
-/* 模式 / 模型 chip 是只读信息，不给可点的暗示。 */
-.composer__mode,
-.composer__model {
-  cursor: default;
-}
-
-.composer__model {
-  max-width: 240px;
-  font-family: var(--ant-font-family-code, monospace);
-}
-
-.composer__send {
-  flex: none;
-  margin-left: var(--ant-margin-xxs);
-}
-
-.composer__notice {
-  display: block;
-  font-size: var(--ant-font-size-sm);
 }
 
 /* 标题与副文案之间给一点呼吸，30px 的标题贴着一行小字会显得挤。 */
@@ -2360,10 +1636,6 @@ onBeforeUnmount(() => {
 
   .layout__side {
     display: none;
-  }
-
-  .topbar__menu {
-    display: inline-flex;
   }
 
   .column {

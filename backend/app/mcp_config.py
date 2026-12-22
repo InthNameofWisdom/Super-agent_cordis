@@ -41,9 +41,17 @@ SERVERS: tuple[tuple[str, str, int], ...] = (
     ("cordis", "backend/mcp/cordis_server.py", 60_000),
     # 联网检索（契约 v1.3 P1）：一次检索是秒级的，60s 已经远超上游超时（默认 8s）。
     ("search", "backend/mcp/search_server.py", 60_000),
-    # 工作区内写工具（契约 v1.8.3 §3.9）：**只在 permission=write 时出现**。SDK 自带的
+    # 工作区内写工具（契约 v1.8.3 §3.9）：**只在 permission=write / full 时出现**。SDK 自带的
     # write/edit 不做 cwd 约束，所以写盘能力只能由这个自带路径校验的 server 提供（见 modes.py）。
-    (modes.FS_SERVER, "backend/mcp/fs_server.py", 60_000),
+    # 超时 600s：越界写会经 `POST /internal/questions` 弹给用户确认（docs/plan-ui.md §7.5.3），
+    # 而人在想的时候工具调用不能先被 SDK 判死 —— 后端问题 TTL 300s < fs 的询问 HTTP 超时 540s
+    # < 这里的 600s，与 shell 同一条阶梯（shell 多一档命令自身 300s，所以它要 900s）。
+    (modes.FS_SERVER, "backend/mcp/fs_server.py", 600_000),
+    # 命令执行（§3.9 第三档 full）：只在 permission=full 时出现。requestTimeoutMs 要盖住
+    # **一次"命令"可能花掉的全部时间**：人工确认最长等 540s（shell_server 的
+    # SHELL_ASK_HTTP_TIMEOUT_SECONDS，见那里的阶梯 后端 TTL 300s < 540s）+ 命令自身的上限
+    # 300s（MAX_TIMEOUT_MS）= 840s < 900s。给短了，SDK 会在用户还在想的时候先把调用判死。
+    (modes.SHELL_SERVER, "backend/mcp/shell_server.py", 900_000),
     # 外呼 server（契约 §3.9 的 voice 工具）：只在 outbound 模式下出现在配置里。
     # 它住在插件目录里，核心 app **不 import 它**（守卫 grep 必须为空）——这里只是子进程的
     # 脚本路径，所以按段拼出来，免得把"导入方向"的守卫和"子进程路径"混成一件事。
@@ -56,6 +64,23 @@ SERVER_TABLE: dict[str, tuple[str, int]] = {key: (script, timeout) for key, scri
 
 # 语音 server 的脚本位置可被 VOICE_MCP_SCRIPT 覆盖（例如改回 backend/mcp/voice_server.py）。
 VOICE_SCRIPT_ENV = "VOICE_MCP_SCRIPT"
+
+# shell server 的确认通道（`POST /internal/questions`，与 ask_server 同一条）：它**必须显式
+# 拿到后端 URL**——没配就是 fail closed（非白名单命令一律 shell_denied），而"忘了配"最容易
+# 表现成"命令莫名其妙被拒绝"。所以由生成 .mcp.json 的人钉死并写进快照。
+SHELL_ASK_ENV = "MCP_ASK_BACKEND_URL"
+# 两个 server 各自读取工作目录根的环境变量名（与子进程里的常量一一对应）：
+# `backend/mcp/fs_server.py` 的 WRITE_ROOT_ENV、`backend/mcp/shell_server.py` 的 ROOT_ENV。
+FS_ROOT_ENV = "FS_WRITE_ROOT"
+SHELL_ROOT_ENV = "SHELL_ROOT"
+# 后端自己的回环地址：本仓库的约定端口是 8000（与 ask_server 的 DEFAULT_BACKEND 一致）。
+DEFAULT_BACKEND_URL = "http://127.0.0.1:8000"
+
+
+def ask_backend_url() -> str:
+    """shell 子进程要 POST 的后端根 URL：`MCP_ASK_BACKEND_URL`（后端跑在别的端口就改它）。"""
+    raw = (os.getenv(SHELL_ASK_ENV) or "").strip()
+    return (raw or DEFAULT_BACKEND_URL).rstrip("/")
 
 
 def repo_root(backend_dir: Path | None = None) -> Path:
@@ -85,14 +110,25 @@ def _script_for(key: str, overrides: dict[str, str]) -> str:
     return voice_script() if key == modes.VOICE_SERVER else SERVER_TABLE[key][0]
 
 
-def _server_env(key: str, root: Path) -> dict[str, str] | None:
-    """`fs` 的写入根由**生成配置的人**钉死：子进程读到的是仓库根的绝对路径，而不是靠 cwd 猜。
+def _server_env(key: str, workspace: Path) -> dict[str, str] | None:
+    """`fs`/`shell` 的根与确认通道由**生成配置的人**钉死：子进程读到的是绝对路径与 URL，
+    而不是靠 cwd 或默认值猜。
 
     `.mcp.json` 的 `env` 是"额外注入/覆盖"（docs/sdk-notes §20），子进程本来也继承后端环境；
-    显式写进来是为了让"根是哪儿"在这份快照里可查——排查"为什么写不进去"时第一个要看的就是它。
+    显式写进来是为了让"根是哪儿 / 确认发到哪儿"在这份快照里可查——排查"为什么写不进去"
+    和"为什么命令被拒"时，第一个要看的就是它。
+
+    **根 = 本会话的工作目录**（docs/plan-ui.md §7.5.2），不是仓库根：会话级 workspace 才是
+    fs 与 shell 的边界。两个 server 各用自己已有的那个变量名装同一个目录 —— 多造一个名字就
+    多一处能漂的地方。
+
+    两个 server 也都拿到 `MCP_ASK_BACKEND_URL`：写盘/执行越出工作目录时要经
+    `POST /internal/questions` 向用户申请（§7.5.3），没这个 URL 就是 fail closed。
     """
     if key == modes.FS_SERVER:
-        return {"FS_WRITE_ROOT": str(root)}
+        return {FS_ROOT_ENV: str(workspace), SHELL_ASK_ENV: ask_backend_url()}
+    if key == modes.SHELL_SERVER:
+        return {SHELL_ROOT_ENV: str(workspace), SHELL_ASK_ENV: ask_backend_url()}
     return None
 
 
@@ -102,15 +138,18 @@ def render_mcp_config(
     *,
     mode: str | None = None,
     permission: str | None = None,
+    workspace: str | Path | None = None,
     servers: Iterable[str] | None = None,
     voice_override: str | None = None,
 ) -> dict[str, Any]:
     """与样例同结构的配置：`command` 是解释器绝对路径，server 集合由 mode/permission 决定。
 
     `servers` 显式指定时优先于 mode/permission（测试与验收用的窄口子）；都不给 = work + read。
+    `workspace` 是本会话的工作目录（省略 = 仓库根），写进 fs/shell 的 `env` 当根。
     """
     python = str(interpreter or sys.executable)
     root = repo_root(backend_dir)
+    ws = Path(workspace).resolve() if workspace else root
     wanted: Sequence[str] = (
         tuple(servers) if servers is not None else server_names(mode, permission)
     )
@@ -130,7 +169,7 @@ def render_mcp_config(
             "args": [relative],
             "requestTimeoutMs": timeout_ms,
         }
-        env = _server_env(key, root)
+        env = _server_env(key, ws)
         if env:
             entry["env"] = env
         rendered[key] = entry
@@ -143,6 +182,7 @@ def render_mcp_config_text(
     *,
     mode: str | None = None,
     permission: str | None = None,
+    workspace: str | Path | None = None,
     servers: Iterable[str] | None = None,
     voice_override: str | None = None,
 ) -> str:
@@ -151,6 +191,7 @@ def render_mcp_config_text(
         backend_dir,
         mode=mode,
         permission=permission,
+        workspace=workspace,
         servers=servers,
         voice_override=voice_override,
     )
@@ -164,16 +205,25 @@ def write_mcp_config(
     backend_dir: Path | None = None,
     mode: str | None = None,
     permission: str | None = None,
+    workspace: str | Path | None = None,
     voice_override: str | None = None,
 ) -> Path | None:
     """原子写（mkstemp + os.replace）；内容逐字节相同时不动文件。失败返回 None，不抛。
 
     返回值是写过的路径；`None` 表示仓库根不可写（只读校验/权限问题），此时 MCP 工具起不来，
     由调用方记录一条 error —— 一个能起但 MCP 哑掉的后端比一个起不来的后端更难查。
+
+    `workspace` 进 `env`，所以换工作目录的那一刻文件内容就变了（"逐字节相同就不动文件"这条
+    规则照旧：同一个 workspace 的第二次渲染仍然不碰 mtime）。
     """
     target = Path(path) if path is not None else mcp_config_path(backend_dir)
     text = render_mcp_config_text(
-        interpreter, backend_dir, mode=mode, permission=permission, voice_override=voice_override
+        interpreter,
+        backend_dir,
+        mode=mode,
+        permission=permission,
+        workspace=workspace,
+        voice_override=voice_override,
     )
     payload = text.encode("utf-8")
     try:
@@ -182,10 +232,11 @@ def write_mcp_config(
         current = None
     if current == payload:
         log.info(
-            "mcp config unchanged interpreter=%s mode=%s permission=%s path=%s",
+            "mcp config unchanged interpreter=%s mode=%s permission=%s workspace=%s path=%s",
             interpreter or sys.executable,
             modes.normalize(mode),
             modes.normalize_permission(permission),
+            workspace or "-",
             target,
         )
         return target
@@ -209,10 +260,11 @@ def write_mcp_config(
                 pass
         return None
     log.info(
-        "mcp config written interpreter=%s mode=%s permission=%s path=%s servers=%s",
+        "mcp config written interpreter=%s mode=%s permission=%s workspace=%s path=%s servers=%s",
         interpreter or sys.executable,
         modes.normalize(mode),
         modes.normalize_permission(permission),
+        workspace or "-",
         target,
         ",".join(json.loads(text)["mcpServers"]),
     )

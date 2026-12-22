@@ -36,7 +36,7 @@ export interface StreamOptions {
   signal?: AbortSignal;
   /** 契约 §3.9：省略 = 后端默认 work；换模式必须新会话（同会话换 mode 是 409）。 */
   mode?: AgentMode;
-  /** 契约 v1.8.3 §3.9：省略 = read；会话建立后同样不可改（同会话换 permission 是 409）。 */
+  /** 契约 §3.9：省略 = read（三档 read / write / full）；会话建立后同样不可改（同会话换 permission 是 409）。 */
   permission?: AgentPermission;
 }
 

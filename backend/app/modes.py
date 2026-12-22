@@ -1,4 +1,4 @@
-"""三种模式 + 两档工作权限的门控表（契约 §3.9）：mode/permission -> MCP 服务器 / SDK 工具 / 提示词后缀。
+"""三种模式 + 三档工作权限的门控表（契约 §3.9）：mode/permission -> MCP 服务器 / SDK 工具 / 提示词后缀。
 
 为什么单独一个模块：一次选择同时决定三件事——生成的 `.mcp.json` 里允许出现哪些
 MCP server、SDK 会话拿到哪些工具、模型被告知自己有什么能力；前端还要从
@@ -23,18 +23,26 @@ OUTBOUND = "outbound"
 MODES: tuple[str, ...] = (CHAT, WORK, OUTBOUND)
 DEFAULT_MODE = WORK
 
-# 契约 v1.8.3 §3.9「工作权限」——与会话模式并列的第二个维度。
-# read = 只读（默认，什么都不追加）；write = 额外挂 `fs` 服务器，写入范围由那个进程自己钉在仓库根内。
+# 契约 v1.8.3 §3.9「工作权限」——与会话模式并列的第二个维度。三档，由弱到强：
+#   read  = 只读（默认，什么都不追加）
+#   write = 额外挂 `fs` 服务器，写入范围由那个进程自己钉在**本会话的工作目录**内
+#   full  = 完全权限（可执行命令）：write 的全部 + `shell` 服务器（`shell_run`）
 READ = "read"
 WRITE = "write"
-PERMISSIONS: tuple[str, ...] = (READ, WRITE)
+FULL = "full"
+PERMISSIONS: tuple[str, ...] = (READ, WRITE, FULL)
 DEFAULT_PERMISSION = READ
-# 只有 write 权限才出现的 MCP 服务器：SDK 自带的 write/edit **不做 cwd 约束**（实测见契约 §3.9），
+# 只有 write/full 权限才出现的 MCP 服务器：SDK 自带的 write/edit **不做 cwd 约束**（实测见契约 §3.9），
 # 所以"工作区内修改"必须走这个自带路径校验的服务器。
 FS_SERVER = "fs"
+# 只有 full 才出现的 MCP 服务器（shell_run）：白名单前缀自动放行，其余弹人工确认。
+# 为什么不用 SDK 自带的 bash：它不做 cwd 约束，而且本机 Git bash 起不来（见 §0.17 / §0.19）。
+SHELL_SERVER = "shell"
 # chat + write 不是"降级成 read"，而是**拒绝**：chat 的产品承诺是纯对话、不碰文件。
 # 这句话同时是 422 的 detail 原文（前端直接展示），所以写成常量。
 WRITE_IN_CHAT_MESSAGE = "chat mode does not support write permission; use mode=work"
+# chat + full 同理：能执行命令的纯对话会话不存在，门在表里，不在提示词里。
+FULL_IN_CHAT_MESSAGE = "chat mode does not support full permission; use mode=work"
 
 # work 挂载的 MCP 服务器：AI 反问 / 子智能体 / Cordis 插件桥（"业务 MCP" 指的就是 cordis）
 # + 联网检索（契约 v1.3 P1）。search 就是"双路"里的直连那一路。
@@ -104,15 +112,44 @@ _WRITE_PROMPT = (
     "新建或整文件覆盖；\n"
     '- tool "fs_edit"，arguments {"path":"scripts/x.py","edits":[{"oldText":"...","newText":"..."}]}：'
     "按原文精确替换（oldText 一字不差，找不到就整次失败，文件不会被改）。\n"
-    "写入范围**只限于仓库根之内**：绝对路径指向仓库根之外、路径里含 `..` 逃逸、仓库内的符号链接"
-    "指向根外，一律被拒绝（返回 ok:false 与 error.code=fs_outside_root，什么都没写）。"
-    "越界时不要换写法重试：仓库根之外没有可用路径（没有 bash，也不能写 %TEMP% 或其它盘符），"
-    "请如实告诉用户该改的是仓库内的哪个文件。"
+    "写入范围**原则上限于本会话的工作目录之内**（工作目录在创建会话时选定，默认是仓库根）："
+    "绝对路径指向工作目录之外、路径里含 `..` 逃逸、工作目录内的符号链接指向外面，"
+    "会先**弹给用户当场批准**（用户答「允许」后本会话内记住这个路径）。"
+    "用户拒绝、超时或没有确认通道时返回 ok:false 与 error.code=fs_outside_root，什么都没写。"
+    "被拒（fs_outside_root）之后不要换写法重试同一个目标：如实告诉用户这个路径在工作目录之外、"
+    "需要他批准（或把新会话的工作目录选在那里）。"
+    "注意 fs 只管**写入**：read/ls/grep/find 这些读工具不受工作目录约束，所以不要声称"
+    "「工作目录外的文件我读不到」。"
 )
 _READ_PROMPT = (
     "本会话的工作权限是 read（仅可查看）：**没有任何写入能力**（write/edit 类工具一个都没有挂载，"
     "改了文件也看不到效果）。需要修改文件时告诉用户开一个新会话并选择 write 权限"
     "（权限和模式一样，在会话生命周期内固定）。不要声称自己已经写入或修改了文件。"
+)
+# 第三档 full（契约 v1.8.3 §3.9 的续档）：能执行命令，但**不是**"想跑什么跑什么"。
+# 三件必须讲清的事：①工具名与调用形状（模型只有 mcp 网关，不点名就猜不到）；
+# ②白名单自动放行、其余弹确认 —— 被拒的语义是"用户没批准"，所以**不许换写法重试**；
+# ③cwd 默认就是仓库根，根外一律 shell_cwd_outside（和 fs 的边界是同一句话）。
+_SHELL_PROMPT = (
+    "本会话的工作权限是 full（完全权限，可执行命令）：除 fs 的写入工具外，还挂了 shell 服务器，"
+    '调用形状 {"action":"call","server":"shell","name":"shell_run","arguments":{...}}：\n'
+    '- tool "shell_run"，arguments {"command":"python scripts/hello_shell.py","timeout_ms":30000,'
+    '"cwd":"."}：在本会话的工作目录内执行一条 shell 命令（Windows 上是 PowerShell，其它平台是 bash）；'
+    "cwd 省略就是工作目录（创建会话时选定，默认是仓库根），timeout_ms 默认 30000、上限 300000。\n"
+    "闸门（不是建议，是后端强制的）：只有**白名单内的单条命令**（ls/cat/echo/pwd/git status/git log/"
+    "git diff/python -m pytest/Get-ChildItem/Write-Output 等）自动放行；**其余任何命令都会弹给用户"
+    "确认**，用户拒绝、超时或无人应答时返回 error.code=shell_denied 且进程根本不会启动。"
+    "命令里带 `;` `|` `&` `>` `<` `` ` `` `$(` 或换行时，即使前缀在白名单里也**必须**经过确认——"
+    "所以别想用 `ls; rm -rf x` 这种拼接过关。\n"
+    "被拒（shell_denied）之后不要换写法重试同一条命令，也不要绕道别的工具达到同样目的："
+    "如实告诉用户这条命令被拒绝了、需要什么，让用户自己决定。\n"
+    "输出：stdout/stderr 各截断到 32KB（截断处有 …[truncated N bytes] 标记，看到它就不要声称"
+    "拿到了完整输出）；超时返回 timed_out=true 与 exit_code=null（整棵进程树已被终止）。"
+    "shell_run 是非交互的：REPL、分页器、要人输入的命令会一路挂到超时，请用非交互写法"
+    "（例如 python scripts/x.py，而不是裸 python -i）。\n"
+    "边界与 write 相同：cwd 必须在工作目录之内；出界会先请用户批准（答「允许」后本会话记住），"
+    "未获批准返回 shell_cwd_outside。**命令本身不做沙箱隔离** —— 这就是为什么非白名单命令"
+    "必须由人点一次允许：命令里写什么路径它就能碰到什么路径，别声称「工作目录外我碰不到」。"
 )
 
 
@@ -148,11 +185,11 @@ class UnknownMode(ValueError):
 
 
 class UnknownPermission(ValueError):
-    """请求里的 permission 不是 read/write 之一（契约 v1.8.3 §3.9：未知值 422）。"""
+    """请求里的 permission 不是 read/write/full 之一（契约 v1.8.3 §3.9：未知值 422）。"""
 
 
 class ModePermissionConflict(ValueError):
-    """mode 与 permission 的组合不被允许（chat + write）。契约 §3.9 v1.8.3：**422**，不降级。
+    """mode 与 permission 的组合不被允许（chat + write、chat + full）。契约 §3.9：**422**，不降级。
 
     chat 的产品承诺是"纯对话、不碰文件"，所以这条约束必须是**门控**而不是提示词：
     靠 `_WRITE_PROMPT` 里的一句话让模型"自己别写"等于把门禁交给被门禁的对象。
@@ -177,7 +214,7 @@ def normalize(value: object) -> str:
 def normalize_permission(value: object = None) -> str:
     """省略（None / 空串 / 纯空白）= read；未知值抛 UnknownPermission（端点答 422）。
 
-    默认必须是 **read**：写权限永远要前端明确要求，不能靠省略拿到的。
+    默认必须是 **read**：写权限/执行权限永远要前端明确要求，不能靠省略拿到的。
     """
     if value is None:
         return DEFAULT_PERMISSION
@@ -190,17 +227,23 @@ def normalize_permission(value: object = None) -> str:
 
 
 def with_permission(spec: ModeSpec, permission: object = None) -> ModeSpec:
-    """给一个基线 spec 叠加权限维度：write 追加 `fs` 服务器 + 写入边界说明，read 原样返回。
+    """给一个基线 spec 叠加权限维度：write 追加 `fs` + 写入边界说明，full 再追加 `shell` +
+    执行闸门说明，read 原样返回。
 
-    chat + write **不产生 spec**，抛 `ModePermissionConflict`（端点 422）。门在这里而不是在提示词里：
-    组合本身就不该存在，任何调用方（含直接渲染 `.mcp.json` 的人）都必须撞上同一道墙。
+    chat + write / chat + full **都不产生 spec**，抛 `ModePermissionConflict`（端点 422）。
+    门在这里而不是在提示词里：组合本身就不该存在，任何调用方（含直接渲染 `.mcp.json` 的人）
+    都必须撞上同一道墙。full 是 write 的**超集**（fs 与 shell 两个 server 都在），不是替代。
     """
     perm = normalize_permission(permission)
     if perm == spec.permission:
         return spec
+    if perm == READ:
+        return ModeSpec(spec.name, spec.mcp_servers, spec.tools, spec.prompt_suffix + "\n\n" + _READ_PROMPT, READ)
+    if spec.name == CHAT:
+        raise ModePermissionConflict(
+            FULL_IN_CHAT_MESSAGE if perm == FULL else WRITE_IN_CHAT_MESSAGE
+        )
     if perm == WRITE:
-        if spec.name == CHAT:
-            raise ModePermissionConflict()
         return ModeSpec(
             spec.name,
             spec.mcp_servers + (FS_SERVER,),
@@ -208,7 +251,13 @@ def with_permission(spec: ModeSpec, permission: object = None) -> ModeSpec:
             spec.prompt_suffix + "\n\n" + _WRITE_PROMPT,
             WRITE,
         )
-    return ModeSpec(spec.name, spec.mcp_servers, spec.tools, spec.prompt_suffix + "\n\n" + _READ_PROMPT, READ)
+    return ModeSpec(
+        spec.name,
+        spec.mcp_servers + (FS_SERVER, SHELL_SERVER),
+        spec.tools,
+        spec.prompt_suffix + "\n\n" + _WRITE_PROMPT + "\n\n" + _SHELL_PROMPT,
+        FULL,
+    )
 
 
 def spec_for(value: object = None, permission: object = None) -> ModeSpec:

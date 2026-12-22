@@ -12,6 +12,7 @@ from typing import Any, Awaitable, Callable
 
 from . import modes
 from .sdk_bridge import compaction_detail
+from .session_store import DEFAULT_WORKSPACE, normalize_workspace
 
 log = logging.getLogger("app.sessions")
 
@@ -48,6 +49,22 @@ class SessionPermissionConflict(RuntimeError):
     def __init__(self, session_id: str, current: str, wanted: str) -> None:
         super().__init__(
             f"session {session_id} is already in permission {current!r}; {wanted!r} needs a new session"
+        )
+        self.session_id = session_id
+        self.current = current
+        self.wanted = wanted
+
+
+class SessionWorkspaceConflict(RuntimeError):
+    """Same session id asked for another working directory (docs/plan-ui.md §7.5.2).
+
+    Same nature as mode/permission: the fs/shell roots of a session are pinned when it is created,
+    and a transcript reopened from disk cannot silently start writing somewhere else.
+    """
+
+    def __init__(self, session_id: str, current: str, wanted: str) -> None:
+        super().__init__(
+            f"session {session_id} is already in workspace {current!r}; {wanted!r} needs a new session"
         )
         self.session_id = session_id
         self.current = current
@@ -346,6 +363,9 @@ class SessionEntry:
     mode: str = modes.DEFAULT_MODE
     # Contract §3.9 v1.8.3: the work permission, equally fixed (read vs write == 能不能落盘).
     permission: str = modes.DEFAULT_PERMISSION
+    # docs/plan-ui.md §7.5.2: the session's working directory (absolute). It is the fs/shell root
+    # and the SDK session's cwd; fixed for the session's lifetime like mode and permission.
+    workspace: str = DEFAULT_WORKSPACE
     mcp_servers: tuple[str, ...] = ()
 
 
@@ -360,7 +380,7 @@ class SessionRegistry:
         on_close: Callable[[str], Awaitable[None]] | None = None,
         lookup_file: ResumeLookup | None = None,
         sweep_hook: Callable[[], Awaitable[None]] | None = None,
-        prepare_mcp: Callable[[modes.ModeSpec], Any] | None = None,
+        prepare_mcp: Callable[[modes.ModeSpec, str], Any] | None = None,
     ) -> None:
         self._factory = factory
         # Runs inside the create lock, right before the factory: it renders the mode's
@@ -403,12 +423,18 @@ class SessionRegistry:
             log.warning("resume lookup failed id=%s", session_id, exc_info=True)
             return None
 
-    def _same_spec(self, entry: SessionEntry, spec: modes.ModeSpec) -> SessionEntry:
-        """Mode first, then permission: both are fixed for a session's lifetime (contract §3.9)."""
+    def _same_spec(self, entry: SessionEntry, spec: modes.ModeSpec, workspace: str) -> SessionEntry:
+        """Mode, then permission, then workspace: all three are fixed for a session's lifetime.
+
+        Mode/permission come from contract §3.9; the workspace is the same rule (docs/plan-ui.md
+        §7.5.2) because it is what the `.mcp.json` snapshot pinned the fs and shell roots to.
+        """
         if entry.mode != spec.name:
             raise SessionModeConflict(entry.session_id, entry.mode, spec.name)
         if entry.permission != spec.permission:
             raise SessionPermissionConflict(entry.session_id, entry.permission, spec.permission)
+        if entry.workspace != workspace:
+            raise SessionWorkspaceConflict(entry.session_id, entry.workspace, workspace)
         return entry
 
     async def get_or_create(
@@ -418,6 +444,7 @@ class SessionRegistry:
         title: str | None = None,
         mode: str | None = None,
         permission: str | None = None,
+        workspace: str | None = None,
     ) -> tuple[SessionEntry, bool]:
         """Memory first; otherwise reopen the transcript the ledger names; last resort a new session.
 
@@ -427,22 +454,25 @@ class SessionRegistry:
         stream on a live session never queues behind somebody else's slow creation.
         """
         spec = modes.spec_for(mode, permission)
+        ws = normalize_workspace(workspace)
         if session_id is not None:
             existing = self._entries.get(session_id)
             if existing is not None:
-                return self._same_spec(existing, spec), False
+                return self._same_spec(existing, spec, ws), False
         async with self._create_lock:
             if session_id is not None:
                 existing = self._entries.get(session_id)
                 if existing is not None:
-                    return self._same_spec(existing, spec), False
+                    return self._same_spec(existing, spec, ws), False
             sid = session_id or new_session_id()
             resume_file = self._resume_file(sid) if session_id else None
             if self._prepare_mcp is not None:
                 # File write, deliberately inside the lock: the session we are about to create
                 # reads this exact content, and nobody else may overwrite it in between.
-                self._prepare_mcp(spec)
-            session = await self._factory(sid, title=title, resume_file=resume_file, mode=spec)
+                self._prepare_mcp(spec, ws)
+            session = await self._factory(
+                sid, title=title, resume_file=resume_file, mode=spec, workspace=ws
+            )
             entry = SessionEntry(
                 session_id=sid,
                 session=session,
@@ -450,14 +480,17 @@ class SessionRegistry:
                 title=title,
                 mode=spec.name,
                 permission=spec.permission,
+                workspace=ws,
                 mcp_servers=tuple(spec.mcp_servers),
             )
             self._entries[sid] = entry
             log.debug(
-                "session created id=%s mode=%s permission=%s servers=%s resumed=%s title=%r total=%d",
+                "session created id=%s mode=%s permission=%s workspace=%s servers=%s resumed=%s"
+                " title=%r total=%d",
                 sid,
                 entry.mode,
                 entry.permission,
+                entry.workspace,
                 list(entry.mcp_servers),
                 entry.resumed_from_file,
                 title,

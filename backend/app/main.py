@@ -34,11 +34,14 @@ from .session_store import (
     clean_title,
     coerce_mode,
     coerce_permission,
+    coerce_workspace,
     delete_file,
     entry_mode,
     entry_permission,
+    entry_workspace,
     find_transcript,
     make_title,
+    normalize_workspace,
     prune_sessions as prune_expired,
     transcript_alive,
 )
@@ -49,6 +52,7 @@ from .sessions import (
     SessionEntry,
     SessionPermissionConflict,
     SessionRegistry,
+    SessionWorkspaceConflict,
 )
 from .tools.search import governance as search_governance
 from .tools.search import providers as search_providers
@@ -64,6 +68,10 @@ class StreamRequest(BaseModel):
     mode: str | None = None
     # Contract §3.9 v1.8.3: work permission, omitted = "read" (write is never the default).
     permission: str | None = None
+    # docs/plan-ui.md §7.5.2: the session's working directory (absolute path); omitted = repo root.
+    # Fixed for the session's lifetime like mode/permission (a different value on a live session
+    # is a 409, not a move).
+    workspace: str | None = None
 
 
 class VoiceApprovalRequest(BaseModel):
@@ -102,6 +110,13 @@ class QuestionOption(BaseModel):
     description: str | None = None
 
 
+class GrantRequest(BaseModel):
+    """The `grant` block of QuestionRequest: what a 允许 answer would unlock (kind + path)."""
+
+    kind: str = Field(min_length=1)
+    path: str = Field(min_length=1)
+
+
 class QuestionRequest(BaseModel):
     """Contract §3.3 body of POST /internal/questions (MCP process only)."""
 
@@ -111,6 +126,9 @@ class QuestionRequest(BaseModel):
     multi_select: bool = False
     allow_custom: bool = True
     timeout_seconds: float | None = None
+    # docs/plan-ui.md §7.5.3: "answering 允许 on THIS question also grants THIS access". Only the
+    # fs/shell children send it, and only for a path outside the session workspace.
+    grant: GrantRequest | None = None
 
 
 class AgentActionRequest(BaseModel):
@@ -167,6 +185,37 @@ class AnswerRequest(BaseModel):
 
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "::ffff:127.0.0.1"})
+
+# docs/plan-ui.md §7.5.3: the ONE grant kind we know -- "this session may touch this path outside
+# its workspace". The label is the wire contract with the fs/shell children: only an answer whose
+# labels contain it counts as 允许 (a custom answer or a timeout never grants anything).
+GRANT_OUTSIDE_PATH = "outside_path"
+GRANT_ALLOW_LABEL = "允许"
+
+
+def workspace_from_request(raw: Any) -> str:
+    """`POST /agent/stream` workspace -> canonical absolute directory (422 on anything unusable).
+
+    Omitted/blank = the repo root (session_store.normalize_workspace). Anything else must be an
+    **absolute path to an existing directory**: a relative one would be relative to the server
+    process's own cwd (a value nobody asked for and nobody can predict), and a missing path would
+    only surface later as a confusing tool error instead of one honest 422.
+    """
+    text = raw.strip() if isinstance(raw, str) else ""
+    if not text:
+        return normalize_workspace(None)
+    candidate = Path(text)
+    if not candidate.is_absolute():
+        raise ValueError(f"workspace must be an absolute path, got {text!r}")
+    try:
+        resolved = candidate.resolve()
+    except OSError as exc:
+        raise ValueError(f"workspace could not be resolved: {text!r} ({exc})") from None
+    if not resolved.exists():
+        raise ValueError(f"workspace does not exist: {resolved}")
+    if not resolved.is_dir():
+        raise ValueError(f"workspace is not a directory: {resolved}")
+    return str(resolved)
 
 
 def is_loopback(request: Request) -> bool:
@@ -303,6 +352,52 @@ class Runtime:
         # Last mcp tool starts (session id + args), used to attribute an /internal/agents call to
         # its parent when more than one session is streaming at the same time.
         self._mcp_calls: list[tuple[str, dict[str, Any]]] = []
+        # docs/plan-ui.md §7.5.3: per-session "you may touch this path outside the workspace"
+        # grants. **Memory only, one session, gone when the session closes** -- a permanent grant
+        # would be a back door left propped open. `_question_grants` remembers which question
+        # carried a grant so /answer can turn a 允许 into a record (the question table itself is
+        # contract §3.3 and knows nothing about grants).
+        self.grants: dict[str, list[str]] = {}
+        self._question_grants: dict[str, str] = {}
+
+    # -- outside-workspace grants (docs/plan-ui.md §7.5.3) ----------------
+    def note_question_grant(self, question_id: str, path: str) -> None:
+        """Remember that answering `question_id` with 允许 grants `path` to the answering session."""
+        self._question_grants[question_id] = path
+        while len(self._question_grants) > 256:  # bounded: unanswered questions must not pile up
+            self._question_grants.pop(next(iter(self._question_grants)))
+
+    def take_question_grant(self, question_id: str) -> str | None:
+        """The path this question would grant (popped: one question grants at most once)."""
+        return self._question_grants.pop(question_id, None)
+
+    def record_grant(self, session_id: str, path: str) -> str:
+        """Add one path to this session's grant list; returns the canonical string stored."""
+        canonical = str(Path(path).resolve())
+        paths = self.grants.setdefault(session_id, [])
+        if canonical not in paths:
+            paths.append(canonical)
+        return canonical
+
+    def grants_for(self, session_id: str | None) -> list[str]:
+        if not session_id:
+            return []
+        return list(self.grants.get(session_id, ()))
+
+    def active_session_id(self) -> str | None:
+        """The session a session-less MCP child belongs to; None when that is not answerable.
+
+        Same "the active turn" attribution `/internal/questions` uses (`registry.streams`), but
+        stricter on purpose: grants are a **per-session** capability, so with two turns streaming
+        there is no honest answer -- guessing (or taking the union) would hand session B what the
+        human allowed for session A. None means "no grants", i.e. the child asks again.
+        """
+        streaming = self.registry.streams.session_ids()
+        if len(streaming) == 1:
+            return streaming[0]
+        if len(streaming) > 1:
+            log.warning("grants lookup ambiguous: %d sessions streaming %s", len(streaming), streaming)
+        return None
 
     def _broadcast_question(self, event: sdk_bridge.SseEvent) -> int:
         """Fan one out-of-band frame (the `question` event) into every live event stream."""
@@ -316,6 +411,10 @@ class Runtime:
         return self.registry.streams.broadcast(("sse", sdk_bridge.agent_event(payload)))
 
     async def _on_session_closed(self, session_id: str) -> None:
+        # Grants die with the session (docs/plan-ui.md §7.5.3): a reaped or closed session's
+        # outside-workspace permissions must not be inherited by a later conversation.
+        if self.grants.pop(session_id, None) is not None:
+            log.info("grants dropped with the session id=%s", session_id)
         await self.agents.forget(session_id)
 
     def note_mcp_call(self, session_id: str, args: Any) -> None:
@@ -420,33 +519,41 @@ class Runtime:
         except OSError:
             log.warning("could not pin the working directory to %s", ROOT_DIR, exc_info=True)
 
-    def _write_mcp_config(self, spec: modes.ModeSpec | None = None) -> None:
+    def _write_mcp_config(self, spec: modes.ModeSpec | None = None, workspace: str | None = None) -> None:
         """The MCP servers must run under *this* interpreter (docs/sdk-notes §20): a bare
-        `python` does not exist on most Ubuntu hosts, and the failure hides in SDK logs."""
+        `python` does not exist on most Ubuntu hosts, and the failure hides in SDK logs.
+
+        `workspace` is this session's working directory; it becomes the fs/shell root inside the
+        snapshot (docs/plan-ui.md §7.5.2). Omitted = the repo root (startup write).
+        """
+        active = spec or modes.spec_for()
         target = mcp_config.write_mcp_config(
             self.settings.mcp_config_path,
-            mode=(spec or modes.spec_for()).name,
-            permission=(spec or modes.spec_for()).permission,
+            mode=active.name,
+            permission=active.permission,
+            workspace=workspace,
             voice_override=self.settings.voice_mcp_script,
         )
         if target is None:
             log.warning(
                 "could not write %s: the mcp tools (%s) will not start",
                 mcp_config.MCP_FILENAME,
-                ", ".join((spec or modes.spec_for()).mcp_servers) or "none",
+                ", ".join(active.mcp_servers) or "none",
             )
 
-    def _prepare_mcp(self, spec: modes.ModeSpec) -> None:
-        """Render this mode's config right before Session.create snapshots it (contract §3.9).
+    def _prepare_mcp(self, spec: modes.ModeSpec, workspace: str) -> None:
+        """Render this mode+workspace config right before Session.create snapshots it (contract §3.9).
 
         Called by the registry *inside* its create lock: two sessions created concurrently in
-        different modes would otherwise race on one file and mount the wrong servers.
+        different modes would otherwise race on one file and mount the wrong servers -- and the
+        same race exists for two sessions with different working directories.
         """
-        self._write_mcp_config(spec)
+        self._write_mcp_config(spec, workspace)
         log.debug(
-            "mcp config prepared mode=%s permission=%s servers=%s",
+            "mcp config prepared mode=%s permission=%s workspace=%s servers=%s",
             spec.name,
             spec.permission,
+            workspace,
             list(spec.mcp_servers),
         )
 
@@ -520,6 +627,7 @@ class Runtime:
             message_count=count if isinstance(count, int) else None,
             mode=entry.mode,
             permission=entry.permission,
+            workspace=entry.workspace,
         )
         if entry.title is None and title:
             entry.title = title
@@ -572,6 +680,7 @@ class Runtime:
         title: str | None = None,
         resume_file: str | None = None,
         mode: str | "modes.ModeSpec" | None = None,
+        workspace: str | None = None,
     ) -> Any:
         """A top-level session: its tool set and prompt come from the mode, not from AGENT_TOOLS."""
         spec = modes.as_spec(mode)
@@ -581,6 +690,7 @@ class Runtime:
             session_id=session_id,
             title=title,
             resume_file=resume_file,
+            workspace=workspace,
         )
 
     async def _create_child_session(self) -> Any:
@@ -603,6 +713,7 @@ class Runtime:
         title: str | None = None,
         resume_file: str | None = None,
         persist: bool | None = None,
+        workspace: str | None = None,
     ) -> Any:
         settings = self.settings
         keep = (
@@ -618,7 +729,9 @@ class Runtime:
         import super_sdk
 
         kwargs: dict[str, Any] = {
-            "cwd": settings.cwd,
+            # docs/plan-ui.md §7.5.2: the SDK session runs in the session's own working directory
+            # (settings.cwd stays the default for the transcript-reader and sub-agent children).
+            "cwd": workspace or settings.cwd,
             "tools": list(tools),
             "no_context_files": True,
             "event_capacity": settings.event_capacity,
@@ -890,6 +1003,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             modes.spec_for(requested_mode, requested_permission)
         except (modes.UnknownMode, modes.UnknownPermission, modes.ModePermissionConflict) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from None
+        try:
+            # docs/plan-ui.md §7.5.2: an unusable working directory is refused before anything is
+            # created (422), never silently replaced by the repo root.
+            requested_workspace = workspace_from_request(payload.workspace)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
         title = make_title(payload.prompt, resolved.session_title_max)
         try:
             entry, created = await runtime.registry.get_or_create(
@@ -897,6 +1016,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 title=title,
                 mode=requested_mode,
                 permission=requested_permission,
+                workspace=requested_workspace,
             )
         except SessionModeConflict as exc:
             # Contract §3.9: a mode is fixed for the session's lifetime; switching needs a new one.
@@ -917,6 +1037,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 status_code=409,
                 content={
                     "detail": "permission is fixed for this session; start a new session to switch"
+                },
+            )
+        except SessionWorkspaceConflict as exc:
+            # docs/plan-ui.md §7.5.2: same rule for the working directory -- the fs/shell roots of
+            # this session were pinned into the `.mcp.json` snapshot at create time.
+            log.info(
+                "workspace switch refused id=%s from=%s to=%s",
+                exc.session_id,
+                exc.current,
+                exc.wanted,
+            )
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "detail": "workspace is fixed for this session; start a new session to switch"
                 },
             )
         except Exception as exc:  # noqa: BLE001 - session bootstrap failure
@@ -964,6 +1099,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=409, detail="already answered") from None
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from None
+        # docs/plan-ui.md §7.5.3: an 允许 answer to a question that carried a `grant` becomes a
+        # record in THIS session's grant list -- one session, memory only, gone when it closes.
+        # The capability itself still comes from the permission tier: only write/full mount the fs
+        # server and only full mounts the shell one, so a read-tier session has nothing to unlock.
+        granted = runtime.take_question_grant(payload.question_id)
+        if granted and any(str(label).strip() == GRANT_ALLOW_LABEL for label in answer["labels"]):
+            recorded = runtime.record_grant(session_id, granted)
+            log.info(
+                "outside-workspace grant recorded session=%s path=%s question=%s",
+                session_id,
+                recorded,
+                payload.question_id,
+            )
         log.info(
             "answer id=%s session=%s labels=%s custom=%s",
             payload.question_id,
@@ -994,6 +1142,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=409, detail="no active turn") from None
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from None
+        if payload.grant is not None:
+            # docs/plan-ui.md §7.5.3: the question is the consent form for one outside-workspace
+            # path. Only an 允许 answer turns it into a grant (see /agent/{sid}/answer).
+            if payload.grant.kind == GRANT_OUTSIDE_PATH:
+                runtime.note_question_grant(pending.question_id, payload.grant.path)
+            else:
+                log.warning(
+                    "ask carries an unknown grant kind=%r question=%s: ignored",
+                    payload.grant.kind,
+                    pending.question_id,
+                )
         log.info(
             "ask registered id=%s client=%s timeout=%.0fs streams=%s question=%r",
             pending.question_id,
@@ -1012,6 +1171,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "status": result["status"],
             "answer": result["answer"],
         }
+
+    @app.get("/internal/grants")
+    async def internal_grants(request: Request) -> dict[str, Any]:
+        """MCP-only (loopback): the outside-workspace paths THIS session may already touch.
+
+        Same "the active turn" attribution as POST /internal/questions -- the child has no session
+        id. Three answers, each deliberate:
+          * no active turn -> 409 `no active turn` (same as /internal/questions: loud, not empty);
+          * exactly one session streaming -> that session's grants;
+          * two or more streaming -> **empty list** (+ a warning). Grants are per-session; guessing
+            or taking the union would hand session B what the human allowed for session A, and the
+            safe outcome of "I cannot tell who is asking" is that the child asks again.
+        """
+        client_host = getattr(request.client, "host", "") or "?"
+        if not is_loopback(request):
+            log.warning("grants rejected: non-loopback client=%s", client_host)
+            raise HTTPException(status_code=403, detail="loopback only")
+        if not runtime.registry.streams.session_ids():
+            raise HTTPException(status_code=409, detail="no active turn")
+        session_id = runtime.active_session_id()
+        return {"grants": runtime.grants_for(session_id), "session_id": session_id}
 
     @app.post("/internal/cordis")
     async def internal_cordis(payload: CordisRequest, request: Request) -> Any:
@@ -1346,8 +1526,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         payload["resumed_from_file"] = entry.resumed_from_file
         # Contract §3.9: the mode is fixed, and this is the snapshot that really got mounted.
         payload["mode"] = entry.mode
-        # Contract §3.9 v1.8.3: the work permission chosen for this session (read | write).
+        # Contract §3.9 v1.8.3: the work permission chosen for this session (read | write | full).
         payload["permission"] = entry.permission
+        # docs/plan-ui.md §7.5.2: this session's working directory (the fs/shell root).
+        payload["workspace"] = entry.workspace
         payload["mcp_servers"] = list(entry.mcp_servers)
         return payload
 
@@ -1463,13 +1645,64 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"session_id": session_id, "auto_compaction": enabled}
 
     # -- multi-session history (contract §3.7) ---------------------------
+    def directory_roots() -> list[dict[str, Any]]:
+        """Top of the picker: existing drive letters on Windows, `/` everywhere else."""
+        if os.name != "nt":
+            return [{"name": "/", "path": "/", "is_dir": True}]
+        return [
+            {"name": f"{letter}:\\", "path": f"{letter}:\\", "is_dir": True}
+            for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+            if Path(f"{letter}:\\").is_dir()
+        ]
+
+    @app.get("/fs/browse")
+    async def fs_browse(path: str | None = None) -> dict[str, Any]:
+        """Server-side directory picker (docs/plan-ui.md §7.5.4): sub-directories of `path`.
+
+        Not limited to any session workspace, on purpose: this endpoint exists to **choose** a
+        working directory, so it has to be able to look around the machine. What it will not do is
+        show file contents: entries are directories only (name + absolute path + is_dir), files are
+        filtered out before they are returned. Empty `path` = the roots (drive letters / `/`).
+
+        Errors: a relative path -> 422 (same rule as the workspace itself); a path that is missing
+        or is a file -> 404; a directory we are not allowed to read -> 403.
+        """
+        text = (path or "").strip()
+        if not text:
+            return {"path": None, "parent": None, "entries": directory_roots()}
+        candidate = Path(text)
+        if not candidate.is_absolute():
+            raise HTTPException(status_code=422, detail=f"path must be an absolute path, got {text!r}")
+        try:
+            target = candidate.resolve()
+        except OSError as exc:
+            raise HTTPException(status_code=422, detail=f"path could not be resolved: {text!r} ({exc})") from None
+        if not target.is_dir():
+            raise HTTPException(status_code=404, detail=f"not a directory: {target}")
+        try:
+            children = sorted(target.iterdir(), key=lambda item: item.name.lower())
+        except OSError as exc:
+            raise HTTPException(status_code=403, detail=f"cannot list {target}: {exc}") from None
+        entries = [
+            {"name": child.name, "path": str(child), "is_dir": True}
+            for child in children
+            if child.is_dir()
+        ]
+        parent = target.parent
+        return {
+            "path": str(target),
+            "parent": None if parent == target else str(parent),
+            "entries": entries,
+        }
+
     @app.get("/sessions")
     async def list_sessions() -> dict[str, Any]:
         """The ledger, newest first, every row annotated with `transcript`.
 
-        Each row carries `mode` (contract §3.7 v1.8.2) and `permission` (contract §3.9 v1.8.3): what
-        the session was created with, or the historical defaults ("work" / "read") for a legacy row
-        that predates the field. `transcript` says whether the jsonl is still on disk: a row whose
+        Each row carries `mode` (contract §3.7 v1.8.2), `permission` (contract §3.9 v1.8.3) and
+        `workspace` (docs/plan-ui.md §7.5.2): what the session was created with, or the historical
+        defaults ("work" / "read" / repo root) for a legacy row that predates the field -- the UI
+        groups the sidebar by that value. `transcript` says whether the jsonl is still on disk: a row whose
         file is gone is still listed (the user remembers the conversation) but marked so the UI can
         say "记录已被清理" instead of offering a click that cannot work.
         SESSION_PERSIST=0 has no ledger at all, so the live registry is
@@ -1486,6 +1719,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "active": runtime.registry.peek(entry["session_id"]) is not None,
                 "mode": entry_mode(entry),
                 "permission": entry_permission(entry),
+                "workspace": entry_workspace(entry),
                 "transcript": transcript_alive(entry),
             }
             for entry in runtime.store.listed()
@@ -1508,6 +1742,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "active": True,
                     "mode": coerce_mode(entry.mode),
                     "permission": coerce_permission(entry.permission),
+                    "workspace": coerce_workspace(entry.workspace),
                     "transcript": False,
                 }
                 for entry in live

@@ -280,12 +280,13 @@ execute_cordis_tool(name: str, arguments: dict | None) -> 插件返回值（文�
 ```json
 {"sessions":[{"session_id":"s-1a2b3c","title":"统计 docs 目录…","created_at":1750000000,
   "updated_at":1750000900,"message_count":8,"session_file":"…jsonl","active":true,"mode":"work",
-  "permission":"read","transcript":true}],
+  "permission":"read","workspace":"C:\\…\\super agent","transcript":true}],
  "session_dir":".sessions","dir_exists":true}
 ```
 
 - `mode`（v1.8.2）：该会话创建时锁定的模式（`chat|work|outbound`）。**会话建立后不可改**；列表要按模式展示/筛选。旧会话（索引里没有 mode）返回 `"mode":"work"` 作为历史默认值。
-- `permission`（v1.8.3）：`read|write`，同样会话内不可改；旧行回落 `"read"`。
+- `permission`（v1.8.3）：`read|write|full`，同样会话内不可改；旧行回落 `"read"`。
+- `workspace`（v1.8.6）：该会话的**工作目录**（绝对路径），会话内不可改；旧行回落仓库根。侧栏按它分组（Codex 的"项目"）。
 - `transcript`（v1.8.4）：`session_file` 指向的文件**是否还在**。`false` = 台账还有这行、但记录已被清理（UI 要显示"记录已不在磁盘上"，不要装作会话是空的）。
 
 - `title`：**首条用户消息截断**（默认 40 字，去换行）；用户可用 PATCH 覆盖；
@@ -392,19 +393,66 @@ body `{"older_than_days": 30}`（可省略，默认取 `SESSION_RETENTION_DAYS`�
 | `work` | `ask` / `agents` / 业务 MCP | `read,ls,grep,find,mcp` |
 | `outbound` | `work` 的全部 + `voice` | `work` 的全部 |
 
-### 工作权限（permission，v1.8.3）
+### 工作权限（permission，v1.8.3 / 三档自 v1.8.5）
 
-`POST /agent/stream` body 增加 `permission: "read" | "write"`（省略 = `"read"`）；未知值 **422**；
+`POST /agent/stream` body 增加 `permission: "read" | "write" | "full"`（省略 = `"read"`）；未知值 **422**；
 `GET /agent/{sid}/state` 与 `GET /sessions` 每条都返回 `permission`；**与会话模式一样，会话建立后不可改**（中途改 → **409 `permission is fixed for this session; start a new session to switch`**）。
 
 | permission | 额外挂载 | 说明 |
 |---|---|---|
 | `read`（仅可查看） | 无 | 现有工具面 `read,ls,grep,find,mcp`；**不提供任何写能力** |
 | `write`（工作区内修改） | MCP 服务器 `fs`（工具 `fs_write` / `fs_edit`） | 写入/编辑**只允许仓库根之内**：绝对路径出界、`..`、符号链接逃逸一律拒绝 |
+| `full`（完全权限，v1.8.5） | 上面 `fs` **再加** MCP 服务器 `shell`（工具 `shell_run`） | 可执行命令。Windows → PowerShell，POSIX → bash；`cwd` 默认仓库根且必须落在仓库根内；**白名单前缀自动放行，其余每条都要人确认** |
 
-**为什么不用 SDK 自带的 `write`/`edit`**：实测（2026-12）SDK 对 `write/edit/read` **完全不做 cwd 约束**——把文件写到 `%TEMP%`、改 `%TEMP%` 下的文件、读 `C:\Windows\win.ini` 全部成功且零报错。所以"工作区内修改"必须由我们自己的 `fs` 服务器实现路径约束，**不允许**把 SDK 的 `write`/`edit` 暴露给模型。
+**`chat` + `write`/`full` → 422**（`chat mode does not support write|full permission; use mode=work`）。
 
-**"完全权限"暂不上线**：它只能靠 `bash` 实现，而 Windows 上 SDK 的 `bash` 走 Git bash，在当前沙箱里起不来（`couldn't create signal pipe, Win32 error 5`）。宁可少一档，也不上线一个名字说"完全"但实际跑不起来的档位。
+**为什么不用 SDK 自带的 `write`/`edit`/`bash`**：实测（2026-12）SDK 对 `write/edit/read` **完全不做 cwd 约束**——把文件写到 `%TEMP%`、改 `%TEMP%` 下的文件、读 `C:\Windows\win.ini` 全部成功且零报错；SDK 的 `bash` 走 Git bash，而本机沙箱里 Git bash 起不来（`couldn't create signal pipe, Win32 error 5`）。所以写与执行都必须由我们自己的 `fs` / `shell` 服务器实现，**不允许**把 SDK 的 `write` / `edit` / `bash` 暴露给模型。
+
+#### `shell` 服务器（v1.8.5）
+
+- 工具 **`shell_run {command, timeout_ms?（默认 30000，上限 300000）, cwd?（默认仓库根）}`**；
+- 平台：`os.name == "nt"` → `powershell -NoProfile -NonInteractive -Command <command>`；否则 `/bin/bash -lc <command>`；`SHELL_BIN` 可覆盖；
+- 返回（成功）：`{"ok":true,"command","cwd","exit_code","timed_out","duration_ms","auto_approved","stdout","stderr"}`；stdout/stderr 各截 **32 KB**（带 `…[truncated N bytes]` 标记）；超时**杀进程树**且 `timed_out=true`、`exit_code=null`；
+- **白名单**：`SHELL_ALLOW_PREFIXES`（逗号分隔；**显式留空 = 一个都不放行**）。默认约 20 条只读命令（`ls,cat,pwd,echo,git status,pytest,python -m pytest,Get-ChildItem,Get-Content,…`）；
+  - 命中前缀 **且** 命令不含 shell 元字符（`; | & > < \`` `$(` 换行）才自动放行；
+  - 前缀必须落在**词边界**（`ls` 不放行 `lsof`）；
+  - **`python <script>` / `python -c` 不在白名单**（等于任意代码执行且不含元字符），一律走确认；
+- **人工确认（HITL）**：非白名单命令 → 子进程 `POST /internal/questions`（与 ask 同一条通道）：`header="执行命令？"`、`options=[{"label":"允许一次"},{"label":"拒绝"}]`、`allow_custom=false`；
+  - 答「允许一次」→ 执行；答「拒绝」/ 超时 / **未配置 `MCP_ASK_BACKEND_URL`** → `shell_denied`（fail closed，**未执行**）；
+- 错误码：`shell_bad_args / shell_cwd_outside / shell_spawn_failed / shell_timeout / shell_denied`，全部 `isError:true` + `{"ok":false,"error":{"code","message"}}`；
+- 超时阶梯：后端 question TTL 300s < shell 的 HTTP 等待 540s，加上命令上限 300s = 840s < `.mcp.json` 的 `requestTimeoutMs = 900s`。
+
+> ⚠️ `full` **不做文件系统沙箱**：白名单里的 `pytest` / `git branch` 仍会执行仓库内可恢复的破坏性动作（`git branch -D`、pytest 会 import 仓库代码）。要更严就缩 `SHELL_ALLOW_PREFIXES`。
+
+### 工作目录（workspace，v1.8.6）
+
+- `POST /agent/stream` body 新增 `workspace: str | null`（**绝对路径**；省略 = 仓库根）；校验：非绝对 → 422 `must be an absolute path`；不存在 → 422 `does not exist`；是文件 → 422 `not a directory`；归一化 `Path(...).resolve()`；
+- **会话内固定**：同会话换 workspace → **409 `workspace is fixed for this session; start a new session to switch`**（判定顺序 mode → permission → workspace）；
+- `GET /agent/{sid}/state` 与 `GET /sessions` 每行返回 `workspace`；旧行缺字段 → 仓库根；
+- 后端接线：`Session.create(cwd=workspace)`；`fs` 的 `FS_WRITE_ROOT` = workspace；`shell` 的 `SHELL_ROOT` = workspace（cwd 默认取它，cwd 参数必须解析在其内）。
+
+#### 目录外访问：申请权限（所有档位可申请 · 本会话记住）
+
+- **默认只能碰 workspace 内**。越界写（`fs_write` / `fs_edit`）或 shell 的 `cwd` 出界时：
+  1. 先 `GET /internal/grants`（loopback，按**当前活跃 turn** 的会话返回 `{"grants": [...]}`；无活跃 turn → 409 `no active turn`；≥2 个活跃会话 → 空列表 + warning，不猜）；
+  2. 命中已授权路径（`is_relative_to`）→ 直接放行；
+  3. 未命中 → `POST /internal/questions`，`header="访问工作目录外的路径？"`、`options=[{"label":"允许"},{"label":"拒绝"}]`、`allow_custom=false`，并带
+     `grant: {"kind":"outside_path","path":"<目标路径>"}`；
+  4. 答「允许」→ 后端把该 `path` 记进**该会话**的 grants（内存，会话关闭即失效，`_on_session_closed` 里 pop）；「拒绝」/ 超时 / 无确认通道 → `fs_outside_root`（message 写明「未获授权」，**不得**换写法重试同一路径）；
+- **授权粒度 = 被请求的那个路径**（最小权限）：同一目标再写直接放行，换目标再问；
+- **能力按当前 permission 档**：`read` 档没有 `fs`/`shell`（天然只读）；`write` 可批读写；`full` 可批读写 + 执行；
+
+#### GET /fs/browse?path=<abs|空> -> 200
+
+```json
+{"path":"C:\\…\\super agent","parent":"C:\\…","entries":[{"name":"backend","path":"C:\\…\\backend","is_dir":true}]}
+```
+- **只列目录**（不列文件内容）；空 `path` → Windows 盘符列表 / POSIX `/`；相对路径 422；不存在或是文件 404；列不动 403；**不受 workspace 限制**（它是"选目录"用的，必须能到处看）。
+- ⚠️ 该端点没有额外鉴权（依赖本机回环）；把后端暴露到非回环之前必须先收口。
+
+> ⚠️ **已知限制（v1.8.6）**：**SDK 自带的 `read / ls / grep / find` 不受 workspace 约束**——它们能读任意路径，不弹确认也不失败。本节"目录外要申请"只覆盖我们自己的 `fs_write` / `fs_edit` / `shell_run`；提示词里也不许声称「工作目录外读不到」。要真管住读，得另开一项（自建 `fs_read/fs_ls/fs_grep/fs_find` 替换 SDK 内建）。
+>
+> 其它已知窟窿：子智能体会话 cwd 仍是仓库根；`/messages` 读历史 transcript 的 `_spawn_session` 仍用 `settings.cwd`；`.mcp.json` 是"最后一台会话赢了"的共享快照（`Session.create` 的快照仍由 create 锁保护，不会挂错 server）。
 
 ### 外呼授权令牌（HMAC，无共享状态）
 

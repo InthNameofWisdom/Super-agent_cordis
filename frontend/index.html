@@ -4,6 +4,26 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Agent Playground</title>
+    <!--
+      防闪：首屏渲染之前先把 data-theme 写到 <html> 上。
+      key 与 src/theme/themeStore.ts 的 PREFS_STORAGE_KEY 必须一致（sa-ui-prefs）。
+    -->
+    <script>
+      (function () {
+        try {
+          var raw = localStorage.getItem("sa-ui-prefs");
+          var prefs = raw ? JSON.parse(raw) : {};
+          var mode = prefs.mode === "light" || prefs.mode === "dark" ? prefs.mode : "system";
+          var systemDark =
+            mode === "system" &&
+            typeof window.matchMedia === "function" &&
+            window.matchMedia("(prefers-color-scheme: dark)").matches;
+          document.documentElement.setAttribute("data-theme", mode === "dark" || systemDark ? "dark" : "light");
+        } catch (error) {
+          document.documentElement.setAttribute("data-theme", "light");
+        }
+      })();
+    </script>
   </head>
   <body>
     <div id="app"></div>

@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from . import modes
+from .config import ROOT_DIR
 
 log = logging.getLogger("app.session_store")
 
@@ -33,9 +34,14 @@ DEFAULT_TITLE_MAX = 40
 # "work" -- the historical default, not a guess at "chat".
 LEGACY_MODE = modes.DEFAULT_MODE
 # Contract §3.9 (v1.8.3): a row written before permissions existed has no `permission` key. It is
-# reported as **read** -- those sessions never had a write tool, so "read" is the truth about them,
-# and guessing "write" would hand a historical conversation a capability it was never granted.
+# reported as **read** -- those sessions never had a write or a shell tool, so "read" is the truth
+# about them, and guessing "write"/"full" would hand a historical conversation a capability it was
+# never granted. `full` (the third tier) needs no special case here: coerce_permission accepts any
+# value modes.PERMISSIONS lists, so an existing row is reported verbatim.
 LEGACY_PERMISSION = modes.DEFAULT_PERMISSION
+# 工作目录（docs/plan-ui.md §7.5.2）：会话级属性，会话内固定。旧行没有 `workspace` 键时回落到
+# 仓库根 —— 那些会话本来就是以仓库根为工作目录建立的，所以这是它们的真实值，不是猜测。
+DEFAULT_WORKSPACE = str(ROOT_DIR)
 # Contract §3.8: 30 days on by default, 0 disables automatic pruning.
 DEFAULT_RETENTION_DAYS = 30.0
 DAY_SECONDS = 86400.0
@@ -59,6 +65,34 @@ def coerce_permission(value: Any) -> str:
 def entry_permission(entry: dict[str, Any]) -> str:
     """The permission a ledger row was created with; a legacy row (no key) -> `read`."""
     return coerce_permission(entry.get("permission"))
+
+
+def coerce_workspace(value: Any) -> str:
+    """A stored workspace passes through; anything else (missing/blank) -> the repo root.
+
+    Read side only: a ledger row is reported **as written**, never resolved again, so a row that
+    names a directory which has since been deleted is still reported faithfully.
+    """
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return DEFAULT_WORKSPACE
+
+
+def entry_workspace(entry: dict[str, Any]) -> str:
+    """The workspace a ledger row was created with; a legacy row (no key) -> the repo root."""
+    return coerce_workspace(entry.get("workspace"))
+
+
+def normalize_workspace(value: Any = None) -> str:
+    """A request/db value -> the canonical workspace string: `Path(...).resolve()`, or the default.
+
+    Omitted/blank means the repo root. Everything else is resolved once here so the value that is
+    compared (session fixed-ness), rendered into `.mcp.json` and reported by the API is one string.
+    """
+    text = value.strip() if isinstance(value, str) else ""
+    if not text:
+        return DEFAULT_WORKSPACE
+    return str(Path(text).resolve())
 
 
 def make_title(text: str, max_chars: int = DEFAULT_TITLE_MAX) -> str:
@@ -275,12 +309,14 @@ class SessionStore:
         message_count: int | None = None,
         mode: str | None = None,
         permission: str | None = None,
+        workspace: str | None = None,
     ) -> dict[str, Any] | None:
         """Upsert one session: title only when it has none yet, timestamps on every turn.
 
-        `mode` and `permission` are written **only when the row is created** (contract §3.7 v1.8.2 /
-        §3.9: both are fixed for a session's lifetime), so a later turn can never move an existing
-        row to another mode or permission -- renaming or streaming leaves the stored values alone.
+        `mode`, `permission` and `workspace` are written **only when the row is created**
+        (contract §3.7 v1.8.2 / §3.9 / docs/plan-ui.md §7.5.2: all three are fixed for a session's
+        lifetime), so a later turn can never move an existing row to another mode, permission or
+        working directory -- renaming or streaming leaves the stored values alone.
         """
         if not self.enabled or not session_id:
             return None
@@ -298,6 +334,7 @@ class SessionStore:
                     "session_file": None,
                     "mode": coerce_mode(mode),
                     "permission": coerce_permission(permission),
+                    "workspace": coerce_workspace(workspace),
                 }
                 entries.append(found)
             if title and not str(found.get("title") or "").strip():

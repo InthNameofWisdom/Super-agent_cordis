@@ -146,8 +146,13 @@ def test_write_renders_the_requested_mode(work_dir: Path):
 # -- 3. 创建会话的临界区 -----------------------------------------------------
 
 def _write_mode(target: Path):
-    def prepare(spec: modes.ModeSpec) -> None:
-        mcp_config.write_mcp_config(target, mode=spec.name, voice_override="backend/mcp/cordis_server.py")
+    def prepare(spec: modes.ModeSpec, workspace: str | None = None) -> None:
+        mcp_config.write_mcp_config(
+            target,
+            mode=spec.name,
+            workspace=workspace,
+            voice_override="backend/mcp/cordis_server.py",
+        )
 
     return prepare
 
@@ -156,7 +161,7 @@ def test_create_lock_keeps_config_and_create_atomic(work_dir: Path):
     target = work_dir / mcp_config.MCP_FILENAME
     seen: list[tuple[str, list[str], list[str]]] = []
 
-    async def factory(sid, *, title=None, resume_file=None, mode=None):
+    async def factory(sid, *, title=None, resume_file=None, mode=None, workspace=None):
         before = list(json.loads(target.read_text(encoding="utf-8"))["mcpServers"])
         await asyncio.sleep(0.02)  # a slow Session.create: exactly the window a race needs
         after = list(json.loads(target.read_text(encoding="utf-8"))["mcpServers"])
@@ -187,7 +192,7 @@ def test_lookup_of_a_live_session_never_queues_behind_a_creation():
     started = asyncio.Event()
     release = asyncio.Event()
 
-    async def factory(sid, *, title=None, resume_file=None, mode=None):
+    async def factory(sid, *, title=None, resume_file=None, mode=None, workspace=None):
         calls["n"] += 1
         if calls["n"] == 1:
             return object()
@@ -216,7 +221,7 @@ def test_lookup_of_a_live_session_never_queues_behind_a_creation():
 
 
 def test_same_session_with_another_mode_is_refused():
-    async def factory(sid, *, title=None, resume_file=None, mode=None):
+    async def factory(sid, *, title=None, resume_file=None, mode=None, workspace=None):
         return object()
 
     async def scenario():
@@ -609,7 +614,11 @@ def test_render_appends_fs_only_for_write_and_pins_the_root():
     assert list(write)[-1] == "fs"
     assert write["fs"]["args"] == ["backend/mcp/fs_server.py"]
     assert write["fs"]["command"] == sys.executable
-    assert write["fs"]["env"] == {"FS_WRITE_ROOT": str(mcp_config.repo_root())}
+    assert write["fs"]["env"] == {
+        "FS_WRITE_ROOT": str(mcp_config.repo_root()),
+        # docs/plan-ui.md §7.5.3：越界写要经 /internal/questions 申请，所以确认通道 URL 也在快照里。
+        mcp_config.SHELL_ASK_ENV: "http://127.0.0.1:8000",
+    }
     assert "env" not in write["ask"], "只有 fs 需要注入根"
     assert mcp_config.render_mcp_config(mode="work", permission="write") == mcp_config.render_mcp_config(
         mode="work", permission="write"
@@ -622,7 +631,7 @@ def test_render_without_permission_stays_read_only():
 
 
 def test_registry_refuses_a_permission_change(work_dir: Path):
-    async def factory(sid, *, title=None, resume_file=None, mode=None):
+    async def factory(sid, *, title=None, resume_file=None, mode=None, workspace=None):
         return object()
 
     async def scenario():
@@ -809,4 +818,167 @@ def test_sessions_list_reports_permission_and_legacy_rows_fall_back_to_read(work
         for row in json.loads((store_dir / "index.json").read_text(encoding="utf-8"))["sessions"]
     }
     assert stored["s-legacy-perm"] is None, "读侧回落，不回头改写历史行"
+
+
+# -- 6. 第三档 permission = full（完全权限，可执行命令）------------------------
+
+def test_full_is_a_legal_permission_and_a_superset_of_write():
+    """full = write 的全部 + shell（不是"替代 write"）：两个 server 都要在。"""
+    assert modes.PERMISSIONS == ("read", "write", "full")
+    assert modes.normalize_permission("full") == "full"
+    assert modes.DEFAULT_PERMISSION == "read", "执行权限绝不能被省略拿到"
+
+    assert modes.spec_for("work", "full").mcp_servers == (
+        "ask",
+        "agents",
+        "cordis",
+        "search",
+        "fs",
+        "shell",
+    )
+    assert modes.spec_for("outbound", "full").mcp_servers == (
+        "ask",
+        "agents",
+        "cordis",
+        "search",
+        "voice",
+        "fs",
+        "shell",
+    )
+    full = modes.spec_for("work", "full")
+    assert full.permission == "full"
+    assert modes.SHELL_SERVER in full.mcp_servers and modes.FS_SERVER in full.mcp_servers
+    assert full.tools == modes.spec_for("work").tools, "权限只加 server，不动 SDK 工具面"
+    # 弱档不许沾到执行能力。
+    assert "shell" not in modes.spec_for("work", "write").mcp_servers
+    assert "shell" not in modes.spec_for("work").mcp_servers
+
+
+def test_chat_with_full_is_refused_by_the_gate_table():
+    with pytest.raises(modes.ModePermissionConflict) as refused:
+        modes.spec_for("chat", "full")
+    assert str(refused.value) == "chat mode does not support full permission; use mode=work"
+    assert modes.spec_for("chat").mcp_servers == ("ask",), "被拒的组合不产生任何降级 spec"
+
+
+def test_full_prompt_spells_out_the_gate_and_the_root_boundary():
+    prompt = modes.spec_for("work", "full").prompt_suffix
+    assert "shell_run" in prompt and '"server":"shell"' in prompt, "工具名与调用形状要写清"
+    assert "仓库根" in prompt, "cwd 默认仓库根这句话必须在"
+    assert "shell_denied" in prompt, "被拒的语义要提前说明，否则模型会换写法重试"
+    assert "确认" in prompt and "白名单" in prompt, "闸门是提示词里必须讲清的条件"
+    assert "fs_write" in prompt, "full 包含 write 的全部能力"
+    assert "shell_run" not in modes.spec_for("work", "write").prompt_suffix, "write 档不许提执行"
+
+
+def test_render_full_pins_the_root_and_the_confirmation_channel(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv(mcp_config.SHELL_ASK_ENV, raising=False)
+    rendered = mcp_config.render_mcp_config(mode="work", permission="full")["mcpServers"]
+    assert list(rendered)[-2:] == ["fs", "shell"], "顺序即契约：fs 然后 shell"
+    shell = rendered["shell"]
+    assert shell["command"] == sys.executable, "解释器绝对路径（与 fs 同一条理由）"
+    assert shell["args"] == ["backend/mcp/shell_server.py"]
+    assert shell["env"] == {
+        "SHELL_ROOT": str(mcp_config.repo_root()),
+        mcp_config.SHELL_ASK_ENV: "http://127.0.0.1:8000",
+    }
+    # requestTimeoutMs 要盖住"一次确认最长等待 + 一条命令最长超时"（540s + 300s = 840s）。
+    assert shell["requestTimeoutMs"] >= 840_000
+    assert rendered["fs"]["env"] == {
+        "FS_WRITE_ROOT": str(mcp_config.repo_root()),
+        mcp_config.SHELL_ASK_ENV: "http://127.0.0.1:8000",
+    }, "fs 的根与 shell 同一个（工作目录），确认通道也一样"
+    assert "shell" not in mcp_config.render_mcp_config(mode="work", permission="write")["mcpServers"]
+    assert mcp_config.server_names("outbound", "full")[-1] == "shell"
+
+
+def test_shell_ask_backend_url_is_overridable_and_trimmed(monkeypatch: pytest.MonkeyPatch):
+    """后端跑在别的端口（18080）时，.mcp.json 里注入的就是那个端口 —— 否则确认发不到人。"""
+    monkeypatch.setenv(mcp_config.SHELL_ASK_ENV, "http://127.0.0.1:18080/")
+    rendered = mcp_config.render_mcp_config(mode="work", permission="full")["mcpServers"]
+    assert rendered["shell"]["env"][mcp_config.SHELL_ASK_ENV] == "http://127.0.0.1:18080"
+
+
+def test_stream_permission_full_mounts_fs_and_shell(work_dir: Path):
+    settings = make_settings(mcp_config_path=work_dir / mcp_config.MCP_FILENAME)
+
+    async def scenario():
+        app, client = await open_app(settings)
+        try:
+            raw = await client.post("/agent/stream", json={"prompt": "hi", "permission": "full"})
+            assert raw.status_code == 200, raw.text
+            sid = parse_sse(raw.text)[0]["data"]["session_id"]
+            state = (await client.get(f"/agent/{sid}/state")).json()
+            assert state["permission"] == "full"
+            assert state["mcp_servers"] == [
+                "ask",
+                "agents",
+                "cordis",
+                "search",
+                "fs",
+                "shell",
+            ]
+            on_disk = json.loads(
+                (work_dir / mcp_config.MCP_FILENAME).read_text(encoding="utf-8")
+            )["mcpServers"]
+            assert list(on_disk) == state["mcp_servers"], "文件就是这台会话的快照"
+            assert "SHELL_ROOT" in on_disk["shell"]["env"]
+        finally:
+            await shutdown(app, client)
+
+    run(scenario())
+
+
+def test_stream_refuses_chat_with_full_permission_422(work_dir: Path):
+    settings = make_settings(mcp_config_path=work_dir / mcp_config.MCP_FILENAME)
+
+    async def scenario():
+        app, client = await open_app(settings)
+        try:
+            refused = await client.post(
+                "/agent/stream", json={"prompt": "hi", "mode": "chat", "permission": "full"}
+            )
+            assert refused.status_code == 422, refused.text
+            assert refused.json()["detail"] == (
+                "chat mode does not support full permission; use mode=work"
+            )
+            assert len(app.state.runtime.registry) == 0, "被拒的组合不建会话"
+        finally:
+            await shutdown(app, client)
+
+    run(scenario())
+
+
+def test_session_permission_full_is_stored_and_fixed(work_dir: Path):
+    """full 会进台账、/sessions 原样报回，并且同会话换档 -> 409（与 read/write 同一条规则）。"""
+    store_dir = work_dir / "sessions"
+    store_dir.mkdir(parents=True, exist_ok=True)
+    settings = make_settings(
+        mcp_config_path=work_dir / mcp_config.MCP_FILENAME,
+        session_persist=True,
+        session_dir=store_dir,
+    )
+
+    async def scenario():
+        app, client = await open_app(settings)
+        try:
+            first = await client.post("/agent/stream", json={"prompt": "hi", "permission": "full"})
+            assert first.status_code == 200, first.text
+            sid = parse_sse(first.text)[0]["data"]["session_id"]
+            listed = (await client.get("/sessions")).json()["sessions"]
+            assert [row["permission"] for row in listed if row["session_id"] == sid] == ["full"]
+            downgrade = await client.post(
+                "/agent/stream",
+                json={"prompt": "hi", "session_id": sid, "permission": "read"},
+            )
+            assert downgrade.status_code == 409, downgrade.text
+            assert downgrade.json()["detail"] == (
+                "permission is fixed for this session; start a new session to switch"
+            )
+        finally:
+            await shutdown(app, client)
+
+    run(scenario())
+    stored = json.loads((store_dir / "index.json").read_text(encoding="utf-8"))["sessions"]
+    assert [row.get("permission") for row in stored] == ["full"]
 
