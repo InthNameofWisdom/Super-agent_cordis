@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import {
   Alert,
   Button,
@@ -18,11 +18,13 @@ import {
   Typography,
 } from "ant-design-vue";
 import {
+  CloseCircleOutlined,
   DeleteOutlined,
   EditOutlined,
   FolderOutlined,
   HistoryOutlined,
   PlusOutlined,
+  SearchOutlined,
   SettingOutlined,
 } from "@ant-design/icons-vue";
 import { contextBarPercent, formatContext, formatCost, formatCount, formatPercent } from "../lib/usage";
@@ -31,17 +33,23 @@ import {
   DELETE_BUSY,
   DELETE_GONE,
   GROUP_PREVIEW_LIMIT,
+  HISTORY_PAGE_SIZE,
   MODE_LABELS,
+  SEARCH_DEBOUNCE_MS,
   deleteConfirmText,
   deleteSession,
   displayTitle,
   formatMessageCount,
+  groupSessionsByTime,
   groupSessionsByWorkspace,
+  loadMoreText,
+  matchesSessionQuery,
   pruneSessions,
   pruneSuccessText,
   relativeTime,
   renameSession,
   retentionLine,
+  searchEmptyText,
   sessionsCapacityLine,
 } from "../lib/sessions";
 import type { SessionEntry } from "../lib/sessions";
@@ -50,8 +58,9 @@ import type { AgentMode, SessionStats } from "../types";
 import type { TurnHistoryItem, TurnStatus } from "../viewModels";
 
 /**
- * 左栏（M2，Codex 式）：最上方三个入口（新聊天 / 会话历史 / 设置）+ 「项目」按工作目录分组的会话
- * + 「最近」不分组的时间倒序 + 折叠的本会话回合 + 底部上下文占用。
+ * 左栏（M2，Codex 式）：最上方三个入口（新聊天 / 会话历史 / 设置）+ 搜索框
+ * + 「项目」按工作目录分组的会话 + 「最近」按时间分组（今天/昨天/本周/更早，每页 50 条）
+ * + 折叠的本会话回合 + 底部上下文占用。
  * 入口只放**现在真实存在**的功能，不放任何占位或假条目。
  */
 const props = defineProps<{
@@ -113,17 +122,175 @@ const MODE_FILTERS: { label: string; value: ModeFilter }[] = [
   ...MODE_OPTIONS.map((option) => ({ label: option.label, value: option.value as ModeFilter })),
 ];
 const modeFilter = ref<ModeFilter>("all");
+
+/**
+ * M5 搜索：输入框是即时回显的 searchInput，真正参与过滤的是**防抖后**的 searchQuery，
+ * 免得每敲一个字就把 100+ 行重排一遍。空关键词 = 不过滤。
+ */
+const searchInput = ref("");
+const searchQuery = ref("");
+const searchInputEl = ref<HTMLInputElement | null>(null);
+let searchTimer: ReturnType<typeof setTimeout> | null = null;
+
+function cancelSearchTimer(): void {
+  if (searchTimer !== null) {
+    clearTimeout(searchTimer);
+    searchTimer = null;
+  }
+}
+
+watch(searchInput, (value) => {
+  cancelSearchTimer();
+  searchTimer = setTimeout(() => {
+    searchTimer = null;
+    searchQuery.value = value;
+  }, SEARCH_DEBOUNCE_MS);
+});
+
+onBeforeUnmount(cancelSearchTimer);
+
+const searchActive = computed(() => searchQuery.value.trim().length > 0);
+
+function clearSearch(): void {
+  cancelSearchTimer();
+  searchInput.value = "";
+  searchQuery.value = "";
+}
+
+/** Esc：清空并失焦。只在这个输入框里拦（不冒泡到 window 的「Esc 关右侧面板」）。 */
+function onSearchKeydown(event: KeyboardEvent): void {
+  if (event.key !== "Escape") return;
+  event.stopPropagation();
+  clearSearch();
+  searchInputEl.value?.blur();
+}
+
+/** Ctrl+K 的落点：聚焦搜索框。返回是否真的拿到焦点（侧栏被媒体查询藏起来时为 false）。 */
+function focusSearch(): boolean {
+  const node = searchInputEl.value;
+  if (!node) return false;
+  node.focus();
+  node.select();
+  return document.activeElement === node;
+}
+
+defineExpose({ focusSearch });
+
+/** 模式筛选 + 关键词搜索，两个条件都纯本地，结果仍按 updated_at 倒序（props.sessions 已排好）。 */
 const visibleSessions = computed(() =>
-  modeFilter.value === "all"
-    ? props.sessions
-    : props.sessions.filter((entry) => entry.mode === modeFilter.value),
+  props.sessions.filter(
+    (entry) =>
+      (modeFilter.value === "all" || entry.mode === modeFilter.value) &&
+      matchesSessionQuery(entry, searchQuery.value),
+  ),
 );
 /** 有会话但当前筛选一条都没有：给空态文案，别让人以为历史被清空了。 */
-const filteredEmpty = computed(() => props.sessions.length > 0 && visibleSessions.value.length === 0);
+const filteredEmpty = computed(
+  () => !searchActive.value && props.sessions.length > 0 && visibleSessions.value.length === 0,
+);
+/** 搜索无结果：说的是「没有匹配「x」的会话」，和模式筛选的空态分开。 */
+const searchEmpty = computed(
+  () => searchActive.value && props.sessions.length > 0 && visibleSessions.value.length === 0,
+);
 const filterLabel = computed(() => (modeFilter.value === "all" ? "全部" : MODE_LABELS[modeFilter.value]));
 
 function pickFilter(value: string | number): void {
   if (value === "all" || value === "chat" || value === "work" || value === "outbound") modeFilter.value = value;
+}
+
+/**
+ * 分页：默认只渲染前 50 条（105 条也不一次铺满 DOM），底部「加载更多」再 +50。
+ * 搜索 / 筛选变化时重置回第 1 页。不用虚拟滚动库（无新依赖）。
+ */
+const pageLimit = ref(HISTORY_PAGE_SIZE);
+const pageRows = computed(() => visibleSessions.value.slice(0, pageLimit.value));
+const remainingRows = computed(() => Math.max(0, visibleSessions.value.length - pageRows.value.length));
+
+function loadMore(): void {
+  pageLimit.value += HISTORY_PAGE_SIZE;
+}
+
+/** 时间分组：今天 / 昨天 / 本周 / 更早，按本地时间换算 updated_at（秒）。 */
+const timeGroups = computed(() => groupSessionsByTime(pageRows.value));
+
+/** 键盘导航：在渲染出来的行里 ↑ / ↓ 移动高亮，Enter 打开（和当前会话的 is-active 是两回事）。 */
+const highlightId = ref<string | null>(null);
+const listRef = ref<HTMLElement | null>(null);
+const rowIds = computed(() => pageRows.value.map((entry) => entry.session_id));
+
+watch([searchQuery, modeFilter], () => {
+  pageLimit.value = HISTORY_PAGE_SIZE;
+  highlightId.value = null;
+});
+
+watch(visibleSessions, () => {
+  highlightId.value = null;
+});
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable) return true;
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+}
+
+function scrollHighlightIntoView(): void {
+  const host = listRef.value;
+  const id = highlightId.value;
+  if (!host || id === null) return;
+  const node = Array.from(host.querySelectorAll<HTMLElement>("[data-session-id]")).find(
+    (item) => item.dataset.sessionId === id,
+  );
+  if (node && typeof node.scrollIntoView === "function") node.scrollIntoView({ block: "nearest" });
+}
+
+function moveHighlight(step: number): void {
+  const ids = rowIds.value;
+  if (ids.length === 0) return;
+  const current = highlightId.value === null ? -1 : ids.indexOf(highlightId.value);
+  const next =
+    current < 0
+      ? step > 0
+        ? 0
+        : ids.length - 1
+      : Math.min(ids.length - 1, Math.max(0, current + step));
+  highlightId.value = ids[next] ?? null;
+  scrollHighlightIntoView();
+}
+
+function openEntry(sessionId: string): void {
+  highlightId.value = sessionId;
+  emit("select-session", sessionId);
+}
+
+function openHighlighted(): void {
+  const id = highlightId.value;
+  if (id === null || props.busy) return;
+  emit("select-session", id);
+}
+
+/** 列表内的方向键 / Enter：输入框（搜索框、筛选 radio）里的方向键归它们自己，不在这里抢。 */
+function onListKeydown(event: KeyboardEvent): void {
+  if (isEditableTarget(event.target)) return;
+  if (event.ctrlKey || event.altKey || event.metaKey) return;
+  // 「加载更多」自己有 Enter 语义（click），别被下面的高亮打开抢走。
+  if (event.target instanceof HTMLElement && event.target.closest(".sess__more")) return;
+  if (event.key === "ArrowDown") {
+    event.preventDefault();
+    moveHighlight(1);
+    return;
+  }
+  if (event.key === "ArrowUp") {
+    event.preventDefault();
+    moveHighlight(-1);
+    return;
+  }
+  if (event.key === "Enter") {
+    // 有高亮就自己开（preventDefault 掉行按钮的原生 click，避免开两次）；没高亮就让浏览器自己去点。
+    if (highlightId.value === null) return;
+    event.preventDefault();
+    openHighlighted();
+  }
 }
 
 /**
@@ -292,6 +459,32 @@ async function submitRename(): Promise<void> {
       </Dropdown>
     </nav>
 
+    <!-- 搜索：纯本地过滤（Ctrl+K 聚焦），输入框有清除按钮，Esc 清空并失焦。 -->
+    <div class="side__search">
+      <SearchOutlined class="side__searchIcon" />
+      <input
+        ref="searchInputEl"
+        v-model="searchInput"
+        class="side__searchInput"
+        type="text"
+        placeholder="搜索会话（Ctrl+K）"
+        aria-label="搜索会话"
+        autocomplete="off"
+        spellcheck="false"
+        @keydown="onSearchKeydown"
+      />
+      <button
+        v-if="searchInput.length > 0"
+        type="button"
+        class="side__searchClear"
+        aria-label="清除搜索"
+        title="清除搜索"
+        @click="clearSearch"
+      >
+        <CloseCircleOutlined />
+      </button>
+    </div>
+
     <section v-if="groups.length" class="side__projects" aria-label="项目">
       <Typography.Text class="side__label" type="secondary">项目</Typography.Text>
       <div v-for="group in groups" :key="group.path ?? '__root__'" class="proj" :data-workspace="group.path ?? ''">
@@ -381,51 +574,77 @@ async function submitRename(): Promise<void> {
         还没有历史会话（发一条消息就会自动存下来）
       </Typography.Text>
 
+      <div v-else-if="searchEmpty" class="sess__empty">
+        <Typography.Text class="side__note sess__emptyText" type="secondary">
+          {{ searchEmptyText(searchQuery) }}
+        </Typography.Text>
+        <button type="button" class="side__link sess__emptyClear" @click="clearSearch">清除搜索</button>
+      </div>
+
       <Typography.Text v-else-if="filteredEmpty" class="side__note side__filterEmpty" type="secondary">
         没有「{{ filterLabel }}」模式的会话，切回「全部」看看
       </Typography.Text>
 
-      <ol v-else class="sess">
-        <li v-for="entry in visibleSessions" :key="entry.session_id" class="sess__row">
-          <button
-            type="button"
-            class="sess__item"
-            :class="{ 'is-active': entry.session_id === sessionId }"
-            :data-session-id="entry.session_id"
-            :data-mode="entry.mode"
-            :aria-current="entry.session_id === sessionId ? 'true' : undefined"
-            :disabled="busy"
-            :title="entry.title"
-            @click="emit('select-session', entry.session_id)"
-          >
-            <span class="sess__head">
-              <Tag class="sess__mode" :data-mode="entry.mode" :bordered="false">{{ MODE_LABELS[entry.mode] }}</Tag>
-              <span class="sess__title">{{ displayTitle(entry) }}</span>
-            </span>
-            <span class="sess__meta">
-              {{ relativeTime(entry.updated_at) }} · {{ formatMessageCount(entry.message_count) }}
-            </span>
-            <Spin v-if="switchingTo === entry.session_id" size="small" />
-          </button>
-          <button
-            type="button"
-            class="sess__rename"
-            :aria-label="'重命名 ' + displayTitle(entry)"
-            @click="openRename(entry)"
-          >
-            <EditOutlined />
-          </button>
-          <button
-            type="button"
-            class="sess__delete"
-            :aria-label="'删除 ' + displayTitle(entry)"
-            :disabled="busy"
-            @click.stop="askDelete(entry)"
-          >
-            <DeleteOutlined />
-          </button>
-        </li>
-      </ol>
+      <div v-else class="sess" @keydown="onListKeydown">
+        <div ref="listRef" class="sess__scroll">
+          <section v-for="group in timeGroups" :key="group.bucket" class="sess__group" :data-bucket="group.bucket">
+            <div class="sess__groupHead">
+              <span class="sess__groupName">{{ group.label }}</span>
+              <span class="sess__groupCount">{{ group.sessions.length }}</span>
+            </div>
+            <ol class="sess__list">
+              <li v-for="entry in group.sessions" :key="entry.session_id" class="sess__row">
+                <button
+                  type="button"
+                  class="sess__item"
+                  :class="{
+                    'is-active': entry.session_id === sessionId,
+                    'is-highlight': entry.session_id === highlightId,
+                  }"
+                  :data-session-id="entry.session_id"
+                  :data-mode="entry.mode"
+                  :aria-current="entry.session_id === sessionId ? 'true' : undefined"
+                  :disabled="busy"
+                  :title="entry.title"
+                  @mouseenter="highlightId = entry.session_id"
+                  @focus="highlightId = entry.session_id"
+                  @click="openEntry(entry.session_id)"
+                >
+                  <span class="sess__head">
+                    <Tag class="sess__mode" :data-mode="entry.mode" :bordered="false">{{ MODE_LABELS[entry.mode] }}</Tag>
+                    <span class="sess__title">{{ displayTitle(entry) }}</span>
+                  </span>
+                  <span class="sess__meta">
+                    {{ relativeTime(entry.updated_at) }} · {{ formatMessageCount(entry.message_count) }}
+                  </span>
+                  <Spin v-if="switchingTo === entry.session_id" size="small" />
+                </button>
+                <button
+                  type="button"
+                  class="sess__rename"
+                  :aria-label="'重命名 ' + displayTitle(entry)"
+                  @click="openRename(entry)"
+                >
+                  <EditOutlined />
+                </button>
+                <button
+                  type="button"
+                  class="sess__delete"
+                  :aria-label="'删除 ' + displayTitle(entry)"
+                  :disabled="busy"
+                  @click.stop="askDelete(entry)"
+                >
+                  <DeleteOutlined />
+                </button>
+              </li>
+            </ol>
+          </section>
+        </div>
+        <!-- 「加载更多」钉在滚动区下方：不用先把 50 行滚到底才知道还有多少条。 -->
+        <button v-if="remainingRows > 0" type="button" class="sess__more" @click="loadMore">
+          {{ loadMoreText(remainingRows) }}
+        </button>
+      </div>
     </section>
 
     <Collapse v-model:activeKey="turnPanels" class="side__turns" ghost>
@@ -570,6 +789,60 @@ async function submitRename(): Promise<void> {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* ── 搜索：本地过滤，Ctrl+K 聚焦；清除按钮只在有输入时出现 ── */
+.side__search {
+  display: flex;
+  align-items: center;
+  gap: var(--ant-margin-xxs);
+  padding: 0 var(--ant-padding-xs);
+  border: var(--ant-line-width, 1px) solid var(--ant-color-border);
+  border-radius: var(--ant-border-radius);
+  background: var(--ant-color-bg-container);
+}
+
+.side__search:focus-within {
+  border-color: var(--ant-color-primary-border);
+}
+
+.side__searchIcon {
+  flex: none;
+  font-size: var(--ant-font-size-sm);
+  color: var(--ant-color-text-tertiary);
+}
+
+.side__searchInput {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: var(--ant-padding-xxs) 0;
+  border: none;
+  background: transparent;
+  color: var(--ant-color-text);
+  font: inherit;
+  font-size: var(--ant-font-size-sm);
+  outline: none;
+}
+
+.side__searchInput::placeholder {
+  color: var(--ant-color-text-quaternary);
+}
+
+.side__searchClear {
+  flex: none;
+  display: flex;
+  align-items: center;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--ant-color-text-tertiary);
+  font-size: var(--ant-font-size-sm);
+  cursor: pointer;
+}
+
+.side__searchClear:hover,
+.side__searchClear:focus-visible {
+  color: var(--ant-color-text-secondary);
 }
 
 /* ── 项目：按工作目录分组，组头一行（目录名 + 条数），组内 5 条封顶 ── */
@@ -781,13 +1054,81 @@ async function submitRename(): Promise<void> {
 .sess {
   display: flex;
   flex-direction: column;
-  gap: var(--ant-margin-xxs);
+  gap: var(--ant-margin-xs);
+  min-height: 0;
+}
+
+.sess__scroll {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ant-margin-xs);
   max-height: 34vh;
-  margin: 0;
-  padding: 0;
   overflow-x: hidden;
   overflow-y: auto;
+}
+
+.sess__group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ant-margin-xxs);
+}
+
+/* 时间分组标题：小字 + 条数（不抢注意力，但能一眼看出这一组有多少条）。 */
+.sess__groupHead {
+  display: flex;
+  align-items: center;
+  gap: var(--ant-margin-xxs);
+  padding: 0 var(--ant-padding-xxs);
+}
+
+.sess__groupName {
+  font-size: var(--ant-font-size-sm);
+  font-weight: 600;
+  color: var(--ant-color-text-secondary);
+}
+
+.sess__groupCount {
+  margin-left: auto;
+  font-size: var(--ant-font-size-sm);
+  color: var(--ant-color-text-tertiary);
+}
+
+.sess__list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ant-margin-xxs);
+  margin: 0;
+  padding: 0;
   list-style: none;
+}
+
+/* 「加载更多（还有 N 条）」：一行小字按钮，不做成主按钮（主按钮只有一个）。 */
+.sess__more {
+  align-self: flex-start;
+  padding: var(--ant-padding-xxs) var(--ant-padding-xs);
+  border: var(--ant-line-width, 1px) solid var(--ant-color-border-secondary);
+  border-radius: var(--ant-border-radius-sm);
+  background: transparent;
+  color: var(--ant-color-primary);
+  font: inherit;
+  font-size: var(--ant-font-size-sm);
+  cursor: pointer;
+}
+
+.sess__more:hover {
+  background: var(--ant-color-fill-secondary);
+}
+
+/* 搜索无结果：一句文案 + 清除按钮（不是空列表，也不编造内容）。 */
+.sess__empty {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--ant-margin-xxs);
+}
+
+.sess__emptyText {
+  display: block;
 }
 
 .sess__row {
@@ -823,6 +1164,12 @@ async function submitRename(): Promise<void> {
   border-color: var(--ant-color-primary-border);
   background: var(--ant-color-primary-bg);
   color: var(--ant-color-primary);
+}
+
+/* 键盘 / 鼠标导航的高亮：和「当前会话」不是一回事——只描边，不填主色。 */
+.sess__item.is-highlight {
+  border-color: var(--ant-color-primary-border);
+  background: var(--ant-color-fill-tertiary);
 }
 
 .sess__item:disabled {

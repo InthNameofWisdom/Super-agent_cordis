@@ -356,13 +356,45 @@ function toggleSide(): void {
   sideCollapsed.value = !sideCollapsed.value;
 }
 
+/** 左栏两处实例（宽屏侧栏 / 窄屏抽屉）都要能接住 Ctrl+K 的聚焦。 */
+const sideNavRef = ref<InstanceType<typeof SideNav> | null>(null);
+const drawerNavRef = ref<InstanceType<typeof SideNav> | null>(null);
+
+/** 输入框已专注时不再重复拦截：Ctrl+K 只在「没有输入框在输入」时才接管。 */
+function isTypingTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable) return true;
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+}
+
+/**
+ * Ctrl+K：聚焦会话搜索框。侧栏被折叠先展开；宽屏那一份拿不到焦点（窄屏布局里它被藏了）
+ * 就退到抽屉里那一份。
+ */
+async function focusSessionSearch(): Promise<void> {
+  if (sideCollapsed.value) sideCollapsed.value = false;
+  await nextTick();
+  if (sideNavRef.value?.focusSearch()) return;
+  navOpen.value = true;
+  await nextTick();
+  drawerNavRef.value?.focusSearch();
+}
+
 /**
  * 全局快捷键（挂在 window 上，输入框聚焦时也生效）：
- *   Ctrl+B 折叠/展开左侧栏、Alt+1..4 切右侧面板 tab（并自动展开）、Esc 收起已打开的面板。
- * Ctrl+K 留给 M5 的命令面板，这里不碰。没有 preventDefault 的按键一律不拦，正常打字不受影响。
+ *   Ctrl+K 聚焦会话搜索、Ctrl+B 折叠/展开左侧栏、Alt+1..4 切右侧面板 tab（并自动展开）、
+ *   Esc 收起已打开的面板。没有 preventDefault 的按键一律不拦，正常打字不受影响。
  */
 function onKeydown(event: KeyboardEvent): void {
   const key = event.key.toLowerCase();
+  if (event.ctrlKey && !event.altKey && !event.metaKey && key === "k") {
+    // 输入框里已经在打字：不抢（浏览器/编辑器的 Ctrl+K 归它自己）。
+    if (isTypingTarget(event.target)) return;
+    event.preventDefault();
+    void focusSessionSearch();
+    return;
+  }
   if (event.ctrlKey && !event.altKey && !event.metaKey && key === "b") {
     event.preventDefault();
     toggleSide();
@@ -1136,6 +1168,7 @@ onBeforeUnmount(() => {
   <div class="layout" :class="{ 'layout--side-off': sideCollapsed }">
     <aside v-show="!sideCollapsed" class="layout__side" aria-label="左侧栏">
       <SideNav
+        ref="sideNavRef"
         :session-id="sessionId"
         :turns="historyItems"
         :stats="stats"
@@ -1480,6 +1513,7 @@ onBeforeUnmount(() => {
 
     <Drawer class="navdrawer" placement="left" :width="288" :open="navOpen" :body-style="{ padding: 0 }" @close="navOpen = false">
       <SideNav
+        ref="drawerNavRef"
         :session-id="sessionId"
         :turns="historyItems"
         :stats="stats"

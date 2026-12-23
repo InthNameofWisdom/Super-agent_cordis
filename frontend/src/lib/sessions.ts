@@ -157,6 +157,95 @@ export function groupSessionsByWorkspace(sessions: SessionEntry[]): WorkspaceGro
   return groups;
 }
 
+/**
+ * M5：会话历史的搜索 / 时间分组 / 分页全是**纯本地**的事（/sessions 已经带齐字段，不新增请求）。
+ * 时间戳和上面一样是 unix 秒；分组按**本地时间**算，跨时区/夏令时都走 Date 的本地日历。
+ */
+export const HISTORY_PAGE_SIZE = 50;
+export const SEARCH_DEBOUNCE_MS = 250;
+
+export type TimeBucket = "today" | "yesterday" | "week" | "earlier";
+
+export const TIME_BUCKET_LABELS: Record<TimeBucket, string> = {
+  today: "今天",
+  yesterday: "昨天",
+  week: "本周",
+  earlier: "更早",
+};
+
+/** 桶的渲染顺序：新 → 旧。 */
+const TIME_BUCKET_ORDER: TimeBucket[] = ["today", "yesterday", "week", "earlier"];
+
+function startOfLocalDay(ms: number): number {
+  const day = new Date(ms);
+  day.setHours(0, 0, 0, 0);
+  return day.getTime();
+}
+
+/**
+ * 「本周」的起点 = 6 天前的本地 00:00，也就是「最近 7 天（今天/昨天之外的 2–7 天前）」。
+ * 不按自然周切：那样周一、周二这两天的「本周」永远是空的（今天/昨天已经把本周吃完了）。
+ */
+function startOfRecentWeek(ms: number): number {
+  const day = new Date(startOfLocalDay(ms));
+  day.setDate(day.getDate() - 6);
+  return day.getTime();
+}
+
+/** updated_at（秒）落在哪个时间桶；没有时间戳的旧行只能算「更早」，不编时间。 */
+export function timeBucketOf(updatedAt: number | null, nowMs: number = Date.now()): TimeBucket {
+  if (updatedAt === null || !Number.isFinite(updatedAt)) return "earlier";
+  const ms = updatedAt * 1000;
+  const todayStart = startOfLocalDay(nowMs);
+  const yesterday = new Date(todayStart);
+  yesterday.setDate(yesterday.getDate() - 1);
+  if (ms >= todayStart) return "today";
+  if (ms >= yesterday.getTime()) return "yesterday";
+  if (ms >= startOfRecentWeek(nowMs)) return "week";
+  return "earlier";
+}
+
+/** 搜索口径：title 与 workspace 的子串匹配，大小写不敏感；空关键词 = 不过滤。 */
+export function matchesSessionQuery(entry: SessionEntry, query: string): boolean {
+  const needle = query.trim().toLowerCase();
+  if (needle.length === 0) return true;
+  if (entry.title.toLowerCase().includes(needle)) return true;
+  return (entry.workspace ?? "").toLowerCase().includes(needle);
+}
+
+/** 搜索无结果时的空态文案（把关键词原样回显，别让人怀疑是自己打错了）。 */
+export function searchEmptyText(query: string): string {
+  return `没有匹配「${query.trim()}」的会话`;
+}
+
+export interface TimeGroup {
+  bucket: TimeBucket;
+  label: string;
+  sessions: SessionEntry[];
+}
+
+/** 按时间分桶，桶内保持传入顺序（调用方给的是 updated_at 倒序），空桶不出现。 */
+export function groupSessionsByTime(sessions: SessionEntry[], nowMs: number = Date.now()): TimeGroup[] {
+  const buckets = new Map<TimeBucket, SessionEntry[]>();
+  for (const entry of sessions) {
+    const bucket = timeBucketOf(entry.updated_at, nowMs);
+    const rows = buckets.get(bucket);
+    if (rows) rows.push(entry);
+    else buckets.set(bucket, [entry]);
+  }
+  const groups: TimeGroup[] = [];
+  for (const bucket of TIME_BUCKET_ORDER) {
+    const rows = buckets.get(bucket);
+    if (rows && rows.length > 0) groups.push({ bucket, label: TIME_BUCKET_LABELS[bucket], sessions: rows });
+  }
+  return groups;
+}
+
+/** 底部「加载更多」的文案：还剩多少条没渲染。 */
+export function loadMoreText(remaining: number): string {
+  return `加载更多（还有 ${Math.max(0, Math.round(remaining))} 条）`;
+}
+
 function decodeSessionEntry(raw: unknown): SessionEntry | null {
   if (!isRecord(raw)) return null;
   const id = raw.session_id;
