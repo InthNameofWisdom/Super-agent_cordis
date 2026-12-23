@@ -22,6 +22,11 @@ export interface SessionEntry {
   session_file: string | null;
   /** 该会话是否仍在后端内存 registry 里；false 仍可从 session_file 恢复。 */
   active: boolean;
+  /**
+   * 契约 v1.8.6：这条会话的工作目录（绝对路径，会话内固定）。
+   * 旧行没有该字段 —— 后端按仓库根处理，这里解码成 null，由 workspaceName 给默认文案。
+   */
+  workspace: string | null;
 }
 
 export interface SessionsSnapshot {
@@ -79,6 +84,8 @@ export interface SessionStateSnapshot {
   mcp_servers: string[];
   busy: boolean;
   resumed_from_file: boolean;
+  /** 契约 v1.8.6：该会话的工作目录；后端没给（老后端）时 null，调用方回落 /sessions 行。 */
+  workspace: string | null;
 }
 
 export type SessionsResult<T> = { ok: true; data: T } | { ok: false; error: SessionFailure };
@@ -101,6 +108,55 @@ export const MODE_LABELS = Object.fromEntries(
   MODE_OPTIONS.map((option) => [option.value, option.label]),
 ) as Record<AgentMode, string>;
 
+/** 工作目录缺字段（旧行 / 新会话还没选）时落在后端默认的仓库根，界面用这句而不是空白。 */
+export const DEFAULT_WORKSPACE_LABEL = "仓库根";
+/** 侧栏「项目」组内默认折叠到 5 条，多出来的点「展开显示」。 */
+export const GROUP_PREVIEW_LIMIT = 5;
+
+/** 目录名 = 路径尾段（`C:\a\b` 与 `/a/b` 都取 `b`）；null → 默认文案，不编路径。 */
+export function workspaceName(path: string | null): string {
+  if (path === null) return DEFAULT_WORKSPACE_LABEL;
+  const trimmed = path.replace(/[\\/]+$/, "");
+  if (trimmed.length === 0) return path;
+  const parts = trimmed.split(/[\\/]/);
+  const last = parts[parts.length - 1] ?? "";
+  return last.length > 0 ? last : path;
+}
+
+/** hover title：有路径给完整路径，没有就给一句说明（不编路径）。 */
+export function workspaceTitle(path: string | null): string {
+  return path === null ? "默认工作目录（后端仓库根）" : path;
+}
+
+/** 一个「项目」= 一个工作目录；组内按 updated_at 倒序，组间按各自最新一条倒序。 */
+export interface WorkspaceGroup {
+  /** 目录绝对路径；null = 没有 workspace 字段的旧行（后端按仓库根处理）。 */
+  path: string | null;
+  name: string;
+  title: string;
+  sessions: SessionEntry[];
+}
+
+const newestFirst = (a: SessionEntry, b: SessionEntry): number => (b.updated_at ?? 0) - (a.updated_at ?? 0);
+
+export function groupSessionsByWorkspace(sessions: SessionEntry[]): WorkspaceGroup[] {
+  const buckets = new Map<string, WorkspaceGroup>();
+  for (const entry of sessions) {
+    const path = entry.workspace;
+    const key = path ?? "";
+    const bucket = buckets.get(key);
+    if (bucket) {
+      bucket.sessions.push(entry);
+      continue;
+    }
+    buckets.set(key, { path, name: workspaceName(path), title: workspaceTitle(path), sessions: [entry] });
+  }
+  const groups = [...buckets.values()];
+  for (const group of groups) group.sessions.sort(newestFirst);
+  groups.sort((a, b) => (b.sessions[0]?.updated_at ?? 0) - (a.sessions[0]?.updated_at ?? 0));
+  return groups;
+}
+
 function decodeSessionEntry(raw: unknown): SessionEntry | null {
   if (!isRecord(raw)) return null;
   const id = raw.session_id;
@@ -115,6 +171,7 @@ function decodeSessionEntry(raw: unknown): SessionEntry | null {
     message_count: countOf(raw.message_count),
     session_file: isString(raw.session_file) && raw.session_file.length > 0 ? raw.session_file : null,
     active: raw.active === true,
+    workspace: isString(raw.workspace) && raw.workspace.trim().length > 0 ? raw.workspace : null,
   };
 }
 
@@ -206,6 +263,7 @@ export function decodeSessionState(payload: unknown): SessionStateSnapshot | nul
       : [],
     busy: payload.busy === true,
     resumed_from_file: payload.resumed_from_file === true,
+    workspace: isString(payload.workspace) && payload.workspace.trim().length > 0 ? payload.workspace : null,
   };
 }
 

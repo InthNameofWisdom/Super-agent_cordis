@@ -294,8 +294,11 @@ describe("decodeSessionState / isHistoryGone", () => {
       mcp_servers: [],
       busy: false,
       resumed_from_file: false,
+      // 契约 v1.8.6：workspace 同理 —— 老后端没给就是 null，调用方回落 /sessions 那一行。
+      workspace: null,
     });
     expect(decodeSessionState({ session_id: "s1", mode: "outbound", permission: "write" })?.mode).toBe("outbound");
+    expect(decodeSessionState({ session_id: "s1", workspace: "C:\\repo" })?.workspace).toBe("C:\\repo");
     expect(decodeSessionState({ messages: [] })).toBeNull();
   });
 

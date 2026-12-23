@@ -184,7 +184,7 @@ describe("时间与计数格式化", () => {
     expect(formatMessageCount(8)).toBe("8 条消息");
     expect(formatMessageCount(null)).toBe("—");
     expect(formatMessageCount(-3)).toBe("0 条消息");
-    expect(displayTitle({ session_id: "s", title: "", created_at: null, updated_at: null, message_count: 0, session_file: null, active: false, mode: "work", permission: "read" })).toBe("未命名会话");
+    expect(displayTitle({ session_id: "s", title: "", created_at: null, updated_at: null, message_count: 0, session_file: null, active: false, mode: "work", permission: "read", workspace: null })).toBe("未命名会话");
   });
 });
 

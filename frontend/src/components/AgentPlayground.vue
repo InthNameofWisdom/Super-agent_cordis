@@ -1,16 +1,17 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from "vue";
-import { Alert, Button, Drawer, Segmented, Tag, Typography } from "ant-design-vue";
+import { Alert, Button, Drawer, Modal, Segmented, Spin, Tag, Typography } from "ant-design-vue";
 import { Prompts, Sender, Welcome } from "ant-design-x-vue";
-import { CloseOutlined, ThunderboltOutlined } from "@ant-design/icons-vue";
+import { CloseOutlined, FolderOutlined, ThunderboltOutlined } from "@ant-design/icons-vue";
 import AgentsPanel from "./AgentsPanel.vue";
+import CallPanel from "./CallPanel.vue";
 import Composer from "./Composer.vue";
 import SideNav from "./SideNav.vue";
 import Timeline from "./Timeline.vue";
 import TopBar from "./TopBar.vue";
 import TracePanel from "./TracePanel.vue";
 import UsagePanel from "./UsagePanel.vue";
-import type { HealthState, TraceItem, TraceTurn, TurnHistoryItem } from "../viewModels";
+import type { TraceItem, TraceTurn, TurnHistoryItem } from "../viewModels";
 import type { CallBlock, QuestionBlock, ToolBlock, ToolState, Turn, TurnView } from "../lib/turnModel";
 import { buildRows } from "../lib/turnModel";
 import { summarizeAgents, upsertAgent } from "../lib/agents";
@@ -42,6 +43,9 @@ import { EMPTY_COMPACTION_TALLY, formatContext, formatCost, formatCount, tallyCo
 import type { CompactionTally } from "../lib/usage";
 import { fetchMessages, fetchSessionState, fetchSessions, isHistoryGone } from "../lib/sessions";
 import type { HistoryMessage, MessagesSnapshot, SessionEntry, SessionStateSnapshot } from "../lib/sessions";
+import { workspaceName, workspaceTitle } from "../lib/sessions";
+import { fetchFsBrowse } from "../lib/fsBrowse";
+import type { FsEntry } from "../lib/fsBrowse";
 import type { AgentEvent, AgentInfo, AgentMode, QuestionData, SessionStats } from "../types";
 
 type Phase = "idle" | "streaming" | "done" | "error" | "cancelled";
@@ -68,16 +72,29 @@ const QUICK_ITEMS = QUICK_PROMPTS.map((item) => ({
   description: item.description,
 }));
 
-/** 主区只有两个真实视图：回合时间线（对话）与只读事件平铺（轨迹）。 */
-const TAB_OPTIONS: { label: string; value: "chat" | "trace" }[] = [
-  { label: "对话", value: "chat" },
-  { label: "轨迹", value: "trace" },
-];
+/**
+ * 右侧面板的四个 tab：轨迹 / 子智能体 / 用量 / 通话 —— 四个都是真实存在的组件，
+ * 顶栏不再放它们的入口（M2 瘦身），Alt+1..4 切 tab。
+ */
+type PanelTab = "trace" | "agents" | "usage" | "call";
+const PANEL_TAB_KEYS: PanelTab[] = ["trace", "agents", "usage", "call"];
+const PANEL_TAB_LABELS: Record<PanelTab, string> = {
+  trace: "轨迹",
+  agents: "子智能体",
+  usage: "用量",
+  call: "通话",
+};
+/** 主区只有一个视图：回合时间线（对话）；轨迹/子智能体/用量/通话都在右侧面板。 */
 
 const phase = ref<Phase>("idle");
 const sessionId = ref<string | null>(null);
 /** 本会话的工作模式：切换模式必须新会话（后端对同会话换 mode 返回 409）。 */
 const mode = ref<AgentMode>(DEFAULT_AGENT_MODE);
+/**
+ * 工作目录（契约 v1.8.6）：null = 后端默认的仓库根（发送时整个字段都不写）。
+ * 会话建立后它和 mode / permission 一样固定 —— 换目录必须开新会话（后端 409）。
+ */
+const workspace = ref<string | null>(null);
 /** 本会话的工作权限（契约 v1.8.3 §3.9）：与模式一样在建会话时定死，之后只读。 */
 const permission = ref<AgentPermission>(DEFAULT_AGENT_PERMISSION);
 /**
@@ -105,19 +122,18 @@ const agentsRunning = ref(0);
 const agentsLimit = ref(0);
 /** 回合已结束 → 仍 running 的条目在本端标"未知结果"。 */
 const roundEnded = ref(false);
-/** 主区 Tab：对话（Bubble 时间线）| 轨迹（工具链 + 事件流水，只读）。 */
-const tab = ref<"chat" | "trace">("chat");
+/** 左侧栏折叠态（Ctrl+B 切）：默认展开。 */
+const sideCollapsed = ref(false);
 /** <1024px 时左栏折叠进 Drawer。 */
 const navOpen = ref(false);
 /** 用量面板回报的 /stats 真值：状态条与左栏进度条同读这一份，不重复请求。 */
 const stats = ref<SessionStats | null>(null);
 const scrollerRef = ref<HTMLElement | null>(null);
-/** GET /health 的一次性探测（可手动重试）。 */
-const health = ref<HealthState>("unknown");
-/** 右侧抽屉：面板始终挂载，只是容器显隐（测试钩子必须在未打开时也在 DOM 里）。 */
+/** 右侧面板：默认收起；收起时四个 tab 的内容仍挂载（v-show），只是容器不显示。 */
 const panelOpen = ref(false);
-const panelFocus = ref<"usage" | "agents">("usage");
-const panelHostRef = ref<HTMLElement | null>(null);
+const panelTab = ref<PanelTab>("trace");
+/** 子智能体接口失败（只在列表为空时摆出来，有数据就静默保留）。 */
+const agentsError = ref("");
 /** 左栏点中的回合：滚动定位 + 高亮。 */
 const activeTurnKey = ref<string | null>(null);
 /** 会话历史（GET /sessions，契约 v1.6 §3.7）：后端落盘的索引，真实数据。 */
@@ -133,6 +149,63 @@ const sessionSwitchError = ref("");
 /** 这条会话的记录已不在磁盘上（/messages 404）：显示空态，绝不回落成「新会话首屏」。 */
 const historyMissing = ref(false);
 const switching = computed(() => switchTarget.value !== null);
+
+/* ── 工作目录的目录浏览器（GET /fs/browse，服务端目录选择）────────────────────── */
+const browseOpen = ref(false);
+/** 正在浏览的目录（"" = 根列表：Windows 盘符 / POSIX `/`，此时不能"选定当前目录"）。 */
+const browseCurrent = ref("");
+const browseParent = ref<string | null>(null);
+const browseEntries = ref<FsEntry[]>([]);
+const browseLoading = ref(false);
+const browseError = ref("");
+let browseToken = 0;
+
+async function loadBrowse(path: string): Promise<void> {
+  const token = ++browseToken;
+  browseLoading.value = true;
+  browseError.value = "";
+  const result = await fetchFsBrowse(path, API_BASE);
+  if (token !== browseToken) return;
+  browseLoading.value = false;
+  if (!result.ok) {
+    // 失败保留上一次的列表不动，只把错误摆出来 + 「重试」。
+    browseError.value = result.error.message;
+    return;
+  }
+  browseCurrent.value = result.data.path ?? "";
+  browseParent.value = result.data.parent;
+  browseEntries.value = result.data.entries;
+}
+
+/** 打开浏览器：已经选过目录就从那儿开始，没选过就先给根列表（盘符）。 */
+function openWorkspacePicker(): void {
+  if (workspaceLocked.value) return;
+  browseOpen.value = true;
+  browseEntries.value = [];
+  browseParent.value = null;
+  browseCurrent.value = workspace.value ?? "";
+  void loadBrowse(workspace.value ?? "");
+}
+
+function closeWorkspacePicker(): void {
+  browseOpen.value = false;
+}
+
+function enterDirectory(path: string): void {
+  void loadBrowse(path);
+}
+
+function browseUp(): void {
+  if (browseParent.value === null) return;
+  void loadBrowse(browseParent.value);
+}
+
+/** 选定当前目录：workspace 只记绝对路径，chip 文案由 workspaceName 推。 */
+function chooseWorkspace(): void {
+  if (!browseCurrent.value) return;
+  workspace.value = browseCurrent.value;
+  browseOpen.value = false;
+}
 
 let sequence = 0;
 let runToken = 0;
@@ -225,6 +298,10 @@ function togglePlusNotice(): void {
 }
 /** 会话内的只读一行：模式和权限并列，都是本会话的真实值，不新增控件。 */
 const sessionScopeText = computed(() => `模式 ${modeLabel.value} · ${permissionLabel.value}`);
+/** 会话一开始工作目录就固定（后端对同会话换 workspace 返回 409），chip 从这一刻起只读。 */
+const workspaceLocked = computed(() => sessionId.value !== null);
+const workspaceLabel = computed(() => (workspace.value === null ? "" : workspaceName(workspace.value)));
+const workspaceFullTitle = computed(() => workspaceTitle(workspace.value));
 /** 状态条只显示 /stats 的真值：没有会话时是破折号，不是 0。 */
 const contextText = computed(() => (stats.value ? formatContext(stats.value.context) : "—"));
 const tokensTotalText = computed(() => (stats.value ? formatCount(stats.value.tokens.total) : "—"));
@@ -242,7 +319,66 @@ const historyItems = computed<TurnHistoryItem[]>(() =>
     active: turn.key === activeTurnKey.value,
   })),
 );
-const panelTitle = computed(() => (panelFocus.value === "usage" ? "用量与上下文" : "子智能体"));
+/**
+ * 右侧面板 tab 的可选项：chat 模式没有工具入口（后端不给子智能体），
+ * 所以那一档 tab 如实隐藏 —— 不留一个点了永远空白的页。
+ */
+const panelTabOptions = computed(() =>
+  PANEL_TAB_KEYS.filter((key) => key !== "agents" || hasTools.value).map((key) => ({
+    label: key === "agents" && agentsLimit.value > 0 ? `${PANEL_TAB_LABELS[key]} ${agentsRunningLabel.value}/${agentsLimit.value}` : PANEL_TAB_LABELS[key],
+    value: key,
+  })),
+);
+/** 面板标题（dialog 的可读名）：跟着当前 tab 走。 */
+const panelTitle = computed(() => `右侧面板 · ${PANEL_TAB_LABELS[panelTab.value]}`);
+/** 本会话里所有通话块（右侧「通话」tab 的真实数据源：回合里的 call 块）。 */
+const calls = computed<CallBlock[]>(() =>
+  turns.value.flatMap((turn) => turn.blocks.filter((block): block is CallBlock => block.kind === "call")),
+);
+
+function pickPanelTab(value: string | number): void {
+  if (PANEL_TAB_KEYS.includes(value as PanelTab)) panelTab.value = value as PanelTab;
+}
+
+/** 面板开关（顶栏按钮 / Alt+N 都走这里）：展开并切到指定 tab。 */
+function openPanelTab(tab: PanelTab): void {
+  if (tab === "agents" && !hasTools.value) return;
+  panelTab.value = tab;
+  panelOpen.value = true;
+}
+
+function togglePanel(): void {
+  panelOpen.value = !panelOpen.value;
+}
+
+function toggleSide(): void {
+  sideCollapsed.value = !sideCollapsed.value;
+}
+
+/**
+ * 全局快捷键（挂在 window 上，输入框聚焦时也生效）：
+ *   Ctrl+B 折叠/展开左侧栏、Alt+1..4 切右侧面板 tab（并自动展开）、Esc 收起已打开的面板。
+ * Ctrl+K 留给 M5 的命令面板，这里不碰。没有 preventDefault 的按键一律不拦，正常打字不受影响。
+ */
+function onKeydown(event: KeyboardEvent): void {
+  const key = event.key.toLowerCase();
+  if (event.ctrlKey && !event.altKey && !event.metaKey && key === "b") {
+    event.preventDefault();
+    toggleSide();
+    return;
+  }
+  if (event.altKey && !event.ctrlKey && !event.metaKey) {
+    const slot = ["1", "2", "3", "4"].indexOf(event.key);
+    const target = slot >= 0 ? panelTabOptions.value[slot]?.value : undefined;
+    if (target) {
+      event.preventDefault();
+      openPanelTab(target);
+    }
+    return;
+  }
+  // Esc 只在面板打开时生效；目录浏览器自己开着时让它先关（Modal 的 @cancel 已经处理）。
+  if (event.key === "Escape" && panelOpen.value && !browseOpen.value) panelOpen.value = false;
+}
 /** 当前会话在 /sessions 里的 active：false=磁盘上有但未恢复（/stats 会 404），null=列表里查不到。 */
 const currentSessionActive = computed<boolean | null>(() => {
   const id = sessionId.value;
@@ -510,11 +646,18 @@ function applyEvent(turn: Turn, event: AgentEvent): void {
 /** 面板刷新：GET /agent/{sid}/agents 是唯一的重建来源（挂载 / 回合结束）。 */
 async function refreshAgents(): Promise<void> {
   const id = sessionId.value;
-  if (!id) return;
+  if (!id) {
+    agentsError.value = "";
+    return;
+  }
   const result = await fetchAgents(API_BASE, id);
-  // 后端未就绪或接口缺失时静默：面板保留已有数据，不影响对话。
-  if (!result.ok) return;
+  // 后端未就绪或接口缺失时不动已有数据（不打断对话）；失败原因留给「子智能体」tab 的空态摆出来。
   if (sessionId.value !== id) return;
+  if (!result.ok) {
+    agentsError.value = result.status === null ? "读取子智能体失败：无法连接后端" : `读取子智能体失败（HTTP ${result.status}）`;
+    return;
+  }
+  agentsError.value = "";
   agents.value = result.data.agents;
   agentsRunning.value = result.data.running;
   agentsLimit.value = result.data.limit;
@@ -549,7 +692,6 @@ async function send(): Promise<void> {
   // 在"记录已丢失"的会话里开始新一轮：时间线已经有内容了，空态让位给这一轮。
   historyMissing.value = false;
   overriddenToolIds.clear();
-  tab.value = "chat";
   void nextTick(scrollToBottom);
 
   const controller = new AbortController();
@@ -567,6 +709,8 @@ async function send(): Promise<void> {
       mode: mode.value === DEFAULT_AGENT_MODE ? undefined : mode.value,
       // 同理：read 是后端默认值，省略不发；只有 write 才带，避免破坏既有请求体断言。
       permission: effectivePermission.value === DEFAULT_AGENT_PERMISSION ? undefined : effectivePermission.value,
+      // v1.8.6：仓库根是后端默认值 —— 没选目录就不写这个字段（既有 body 断言不受影响）。
+      workspace: workspace.value ?? undefined,
     });
 
     let outcome: Awaited<ReturnType<typeof iterator.next>>["value"] | null = null;
@@ -690,37 +834,10 @@ function onStats(value: SessionStats | null): void {
   stats.value = value;
 }
 
-async function probeHealth(): Promise<void> {
-  try {
-    const response = await fetch(`${API_BASE}/health`);
-    health.value = response.ok ? "online" : "offline";
-  } catch {
-    health.value = "offline";
-  }
-}
-
-function openPanel(target: "usage" | "agents"): void {
-  panelFocus.value = target;
-  panelOpen.value = true;
-  void nextTick(() => scrollToPanel(target));
-}
-
-function scrollToPanel(target: "usage" | "agents"): void {
-  const host = panelHostRef.value;
-  const node = host?.querySelector<HTMLElement>(`[data-panel="${target}"]`);
-  if (!node) return;
-  if (typeof node.scrollIntoView === "function") {
-    node.scrollIntoView({ block: "start", behavior: "smooth" });
-    return;
-  }
-  if (host) host.scrollTop = node.offsetTop;
-}
-
-/** 左栏点击历史回合：切回对话 Tab 并滚动定位到该回合。 */
+/** 左栏点击历史回合：滚动定位到该回合（主区只有对话这一列，不切视图）。 */
 function selectTurn(key: string): void {
   activeTurnKey.value = key;
   navOpen.value = false;
-  tab.value = "chat";
   void nextTick(() => {
     const host = scrollerRef.value;
     const node = host?.querySelector<HTMLElement>(`[data-turn="${key}"]`);
@@ -819,6 +936,10 @@ function newSession(): void {
   turns.value = [];
   historyMissing.value = false;
   sessionState.value = null;
+  // 新会话可以重新挑目录：清掉上一条会话的 workspace，回到后端默认的仓库根。
+  workspace.value = null;
+  browseOpen.value = false;
+  agentsError.value = "";
   clearComposer();
   steerError.value = "";
   errorMessage.value = "";
@@ -901,6 +1022,15 @@ function resolveSessionPermission(target: string): AgentPermission {
 }
 
 /**
+ * 工作目录同理：只认这条会话自己的值，绝不沿用本地残留 ——
+ * 否则会出现「界面写着 docs、实际在仓库根」的错配（/state 权威，行兜底）。
+ */
+function resolveSessionWorkspace(target: string): string | null {
+  const entry = sessions.value.find((item) => item.session_id === target);
+  return entry ? entry.workspace : null;
+}
+
+/**
  * 切换会话：并发取 `/state`（模式/权限的权威来源）与 `/messages`（只读历史），
  * 全部到手后一次性落地，不存在"换了一半"的中间态。
  * - `/state` 成功 → 采用它的 mode/permission；失败/缺字段 → 保留 /sessions 那一行的值；
@@ -930,6 +1060,10 @@ async function switchSession(target: string): Promise<void> {
   sessionState.value = state;
   mode.value = state?.mode ?? resolveSessionMode(target);
   permission.value = state?.permission ?? resolveSessionPermission(target);
+  // 工作目录也一样：/state 权威，拿不到才回落到这条会话自己的 /sessions 行。
+  workspace.value = state?.workspace ?? resolveSessionWorkspace(target);
+  agentsError.value = "";
+  browseOpen.value = false;
   turns.value = history ? rebuildTurns(history.messages) : [];
   historyMissing.value = history === null;
   clearComposer();
@@ -949,7 +1083,6 @@ async function switchSession(target: string): Promise<void> {
   statsTick.value += 1;
   clearResetTimer();
   void refreshAgents();
-  tab.value = "chat";
   void nextTick(scrollToBottom);
 }
 
@@ -968,18 +1101,15 @@ function scrollToBottom(): void {
   if (host) host.scrollTop = host.scrollHeight;
 }
 
-function switchTab(value: string | number): void {
-  tab.value = value === "trace" ? "trace" : "chat";
-}
-
 onMounted(() => {
   void loadModel();
-  void probeHealth();
   void refreshAgents();
   void loadSessions();
+  window.addEventListener("keydown", onKeydown);
 });
 
 onBeforeUnmount(() => {
+  window.removeEventListener("keydown", onKeydown);
   clearResetTimer();
   if (clockTimer !== null) {
     clearInterval(clockTimer);
@@ -991,15 +1121,10 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="layout">
-    <!-- 面板的挂载点放在最前：Drawer 挂载时它已经在 DOM 里，getContainer 才能指回本组件树。 -->
-    <div ref="panelHostRef" class="panelhost"></div>
-
-    <aside class="layout__side">
+  <div class="layout" :class="{ 'layout--side-off': sideCollapsed }">
+    <aside v-show="!sideCollapsed" class="layout__side" aria-label="左侧栏">
       <SideNav
         :session-id="sessionId"
-        :model-label="modelLabel"
-        :health="health"
         :turns="historyItems"
         :stats="stats"
         :phase="phase"
@@ -1013,7 +1138,6 @@ onBeforeUnmount(() => {
         :retention-days="sessionsRetentionDays"
         :total-bytes="sessionsTotalBytes"
         @select-turn="selectTurn"
-        @probe-health="probeHealth"
         @new-session="newSession"
         @select-session="switchSession"
         @retry-sessions="loadSessions"
@@ -1024,7 +1148,7 @@ onBeforeUnmount(() => {
     </aside>
 
     <section class="layout__main">
-      <!-- 顶栏：状态灯 / 模式·权限只读 Tag / 模型徽标 / 面板入口 / 设置入口，状态全在本组件。 -->
+      <!-- 顶栏（瘦身）：状态灯 / 模式·权限只读 Tag / 模型徽标 / 右侧面板开关 / 设置齿轮 / 取消。 -->
       <TopBar
         :phase="phase"
         :status-label="statusLabel"
@@ -1036,23 +1160,16 @@ onBeforeUnmount(() => {
         :permission="effectivePermission"
         :permission-label="permissionLabel"
         :permission-lock-hint="permissionLockHint"
-        :tab="tab"
-        :tab-options="TAB_OPTIONS"
-        :has-tools="hasTools"
-        :agents-limit="agentsLimit"
-        :agents-running-label="agentsRunningLabel"
         :panel-open="panelOpen"
-        :panel-focus="panelFocus"
         :streaming="isStreaming"
         @open-nav="navOpen = true"
-        @switch-tab="switchTab"
-        @open-panel="openPanel"
+        @toggle-panel="togglePanel"
         @cancel="cancel"
       />
 
       <div ref="scrollerRef" class="layout__scroll" :class="{ 'layout__scroll--centered': isEmpty }">
         <div class="column">
-          <div v-show="tab === 'chat'" class="pane">
+          <div class="pane">
             <!--
               时间线（回合 / 工具步骤计数 / 切换骨架 / 记录已丢失空态）。
               空会话时整块让位给首屏 hero：两者互斥，同一时刻只有一份视图。
@@ -1125,24 +1242,18 @@ onBeforeUnmount(() => {
                 :permission-lock-hint="permissionLockHint"
                 :model-label="modelLabel"
                 :plus-notice="plusNotice"
+                :workspace-label="workspaceLabel"
+                :workspace-title="workspaceFullTitle"
+                :workspace-locked="workspaceLocked"
                 placeholder="描述你想要构建的内容，/ 调用指令，@ 文件或对话"
                 @send="send"
                 @perm-change="changePermission"
                 @toggle-plus="togglePlusNotice"
+                @open-workspace="openWorkspacePicker"
               />
               <Prompts :items="QUICK_ITEMS" :wrap="true" @item-click="useQuickPrompt" />
             </div>
           </div>
-
-          <TracePanel
-            v-show="tab === 'trace'"
-            class="pane"
-            :turns="traceTurns"
-            :agents="agents"
-            :running="agentsRunningLabel"
-            :limit="agentsLimit"
-            :round-ended="roundEnded"
-          />
         </div>
       </div>
 
@@ -1166,9 +1277,13 @@ onBeforeUnmount(() => {
             :permission-locked="permissionLocked"
             :permission-lock-hint="permissionLockHint"
             :model-label="modelLabel"
+            :workspace-label="workspaceLabel"
+            :workspace-title="workspaceFullTitle"
+            :workspace-locked="workspaceLocked"
             placeholder="输入任务，例如：列出当前目录的文件"
             @send="send"
             @perm-change="changePermission"
+            @open-workspace="openWorkspacePicker"
           />
 
           <div v-if="isStreaming" class="steer">
@@ -1222,54 +1337,137 @@ onBeforeUnmount(() => {
       </footer>
     </section>
 
-    <!-- 右侧面板抽屉：容器常驻、只切换显隐类（不用 v-if），面板与测试钩子因此始终在 DOM 里。 -->
-    <div class="paneldrawer" :class="{ 'paneldrawer--open': panelOpen }" :aria-hidden="panelOpen ? undefined : 'true'">
-      <div class="paneldrawer__mask" @click="panelOpen = false"></div>
-      <aside class="paneldrawer__panel" role="dialog" aria-modal="true" :aria-label="panelTitle">
-        <header class="paneldrawer__head">
-          <Typography.Text class="paneldrawer__title" strong>{{ panelTitle }}</Typography.Text>
-          <Button class="paneldrawer__close" type="text" aria-label="关闭面板" @click="panelOpen = false">
-            <template #icon><CloseOutlined /></template>
-          </Button>
-        </header>
-        <div ref="panelHostRef" class="paneldrawer__body">
-          <div class="panels">
-            <div class="panels__item" data-panel="usage" :class="{ 'is-focus': panelFocus === 'usage' }">
-              <UsagePanel
-                :session-id="sessionId"
-                :streaming="isStreaming"
-                :compaction-phase="compactionPhase"
-                :tally="compactionTally"
-                :refresh-tick="statsTick"
-                :api-base="API_BASE"
-                :session-active="currentSessionActive"
-                @update:stats="onStats"
-              />
-            </div>
+    <!--
+      右侧面板（Codex 式侧列，不是遮罩抽屉）：默认收起，四个 tab 的内容始终挂载（v-show），
+      这样隐藏时也不丢状态（子智能体/通话说到底都是本会话的实时数据）。
+      Alt+1..4 切 tab 并自动展开，Esc 收起。
+    -->
+    <aside v-show="panelOpen" class="layout__panel" role="complementary" :aria-label="panelTitle">
+      <header class="panel__head">
+        <Segmented
+          class="paneltabs"
+          size="small"
+          :value="panelTab"
+          :options="panelTabOptions"
+          aria-label="右侧面板"
+          @change="pickPanelTab"
+        />
+        <Button class="panel__close" type="text" aria-label="关闭面板" @click="panelOpen = false">
+          <template #icon><CloseOutlined /></template>
+        </Button>
+      </header>
 
-            <div
-              v-if="hasTools"
-              class="panels__item"
-              data-panel="agents"
-              :class="{ 'is-focus': panelFocus === 'agents' }"
-            >
-              <AgentsPanel
-                :agents="agents"
-                :running="agentsRunningLabel"
-                :limit="agentsLimit"
-                :round-ended="roundEnded"
-              />
-            </div>
-          </div>
+      <div class="panel__body">
+        <!-- 轨迹：TracePanel 自己有空态文案（还没回合时），这里不重复造一套。 -->
+        <div v-show="panelTab === 'trace'" class="panelpane" data-tab="trace">
+          <TracePanel
+            :turns="traceTurns"
+            :agents="agents"
+            :running="agentsRunningLabel"
+            :limit="agentsLimit"
+            :round-ended="roundEnded"
+          />
         </div>
-      </aside>
-    </div>
+
+        <!-- 子智能体：面板自己的空态是「还没有子智能体…」，接口失败只在没数据时摆出来 + 重试。 -->
+        <div v-if="hasTools" v-show="panelTab === 'agents'" class="panelpane" data-tab="agents">
+          <Alert v-if="agentsError && !agents.length" class="panelpane__error" type="warning" :message="agentsError" show-icon>
+            <template #action>
+              <button type="button" class="panelpane__link" @click="refreshAgents">重试</button>
+            </template>
+          </Alert>
+          <AgentsPanel :agents="agents" :running="agentsRunningLabel" :limit="agentsLimit" :round-ended="roundEnded" />
+        </div>
+
+        <!-- 用量：加载 / 空态 / 错误重试都在 UsagePanel 内部（读的是同一份 /stats 真值）。 -->
+        <div v-show="panelTab === 'usage'" class="panelpane" data-tab="usage">
+          <UsagePanel
+            :session-id="sessionId"
+            :streaming="isStreaming"
+            :compaction-phase="compactionPhase"
+            :tally="compactionTally"
+            :refresh-tick="statsTick"
+            :api-base="API_BASE"
+            :session-active="currentSessionActive"
+            @update:stats="onStats"
+          />
+        </div>
+
+        <!-- 通话：本会话回合里的 call 块（外呼模式才会有），没有就如实说没有。 -->
+        <div v-show="panelTab === 'call'" class="panelpane" data-tab="call">
+          <Typography.Text v-if="!calls.length" class="panelpane__empty" type="secondary">
+            这次会话还没有通话（外呼模式下发起电话后会出现在这里）
+          </Typography.Text>
+          <CallPanel
+            v-for="block in calls"
+            :key="block.key"
+            :call="block.call"
+            :api-base="API_BASE"
+            :now="clock"
+          />
+        </div>
+      </div>
+    </aside>
+
+    <!--
+      工作目录浏览器（GET /fs/browse）：只列目录，点一行进去，或用「选定当前目录」定下来。
+      get-container=false：就地挂在本组件里（不 teleport 到 body），样式与测试都好办。
+    -->
+    <Modal
+      :open="browseOpen"
+      title="选择工作目录"
+      :footer="null"
+      :get-container="false"
+      wrap-class-name="browse__wrap"
+      @cancel="closeWorkspacePicker"
+    >
+      <div class="browse">
+        <div class="browse__bar">
+          <Button class="browse__up" size="small" :disabled="browseParent === null" @click="browseUp">上一级</Button>
+          <code class="browse__path" :title="browseCurrent || undefined">
+            {{ browseCurrent || "根目录（选一个盘符）" }}
+          </code>
+        </div>
+
+        <div v-if="browseLoading" class="browse__state">
+          <Spin size="small" />
+          <Typography.Text type="secondary">读取目录…</Typography.Text>
+        </div>
+        <Alert v-else-if="browseError" class="browse__error" type="warning" :message="browseError" show-icon>
+          <template #action>
+            <button type="button" class="browse__retry" @click="loadBrowse(browseCurrent)">重试</button>
+          </template>
+        </Alert>
+        <Typography.Text v-else-if="!browseEntries.length" class="browse__state" type="secondary">
+          这个目录下没有子目录
+        </Typography.Text>
+        <ul v-else class="browse__list">
+          <li v-for="entry in browseEntries" :key="entry.path">
+            <button
+              type="button"
+              class="browse__entry"
+              :data-path="entry.path"
+              :title="entry.path"
+              @click="enterDirectory(entry.path)"
+            >
+              <FolderOutlined class="browse__icon" />
+              <span class="browse__name">{{ entry.name }}</span>
+            </button>
+          </li>
+        </ul>
+
+        <div class="browse__foot">
+          <Button size="small" @click="closeWorkspacePicker">取消</Button>
+          <Button class="browse__choose" size="small" type="primary" :disabled="!browseCurrent" @click="chooseWorkspace">
+            选定当前目录
+          </Button>
+        </div>
+      </div>
+    </Modal>
 
     <Drawer class="navdrawer" placement="left" :width="288" :open="navOpen" :body-style="{ padding: 0 }" @close="navOpen = false">
       <SideNav
         :session-id="sessionId"
-        :model-label="modelLabel"
-        :health="health"
         :turns="historyItems"
         :stats="stats"
         :phase="phase"
@@ -1283,7 +1481,6 @@ onBeforeUnmount(() => {
         :retention-days="sessionsRetentionDays"
         :total-bytes="sessionsTotalBytes"
         @select-turn="selectTurn"
-        @probe-health="probeHealth"
         @new-session="newSession"
         @select-session="switchSession"
         @retry-sessions="loadSessions"
@@ -1296,14 +1493,19 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-/* 三段式：左栏 260px 常驻 + 主区（顶栏 / 独立滚动的居中对话列 / 底部输入坞 / 状态条）。 */
+/* 三段式：左栏 260px（可折叠）+ 主区（顶栏 / 独立滚动的居中对话列 / 底部输入坞 / 状态条）+ 右侧面板列。 */
 .layout {
   display: grid;
-  grid-template-columns: 260px minmax(0, 1fr);
+  grid-template-columns: 260px minmax(0, 1fr) auto;
   height: 100vh;
   overflow: hidden;
   background: var(--sa-surface, var(--ant-color-bg-layout));
   color: var(--ant-color-text);
+}
+
+/* Ctrl+B：左栏整列收掉（v-show 已经把它藏了，这里再把那 260px 让给主区）。 */
+.layout--side-off {
+  grid-template-columns: minmax(0, 1fr) auto;
 }
 
 .layout__side {
@@ -1360,95 +1562,164 @@ onBeforeUnmount(() => {
   gap: var(--ant-margin-md);
 }
 
-/* 抽屉：常驻容器 + visibility/transform 切换；关闭时内容不可聚焦、不可点击。 */
-.panelhost {
-  display: contents;
-}
-
-.paneldrawer {
-  position: fixed;
-  inset: 0;
-  z-index: var(--ant-z-index-popup-base);
-  visibility: hidden;
-  pointer-events: none;
-}
-
-.paneldrawer--open {
-  visibility: visible;
-  pointer-events: auto;
-}
-
-.paneldrawer__mask {
-  position: absolute;
-  inset: 0;
-  background: var(--ant-color-bg-mask);
-  opacity: 0;
-  transition: opacity var(--ant-motion-duration-mid) var(--ant-motion-ease-in-out);
-}
-
-.paneldrawer--open .paneldrawer__mask {
-  opacity: 1;
-}
-
-.paneldrawer__panel {
-  position: absolute;
-  top: 0;
-  right: 0;
-  bottom: 0;
+/* 右侧面板：贴在主区右边的常驻列（不是遮罩抽屉），默认收起；展开时 380px，滚动在面板内部。 */
+.layout__panel {
   display: flex;
   flex-direction: column;
-  width: min(440px, 100%);
+  width: clamp(320px, 30vw, 420px);
+  min-height: 0;
   border-left: var(--ant-line-width, 1px) solid var(--ant-color-border-secondary);
-  background: var(--ant-color-bg-container);
-  box-shadow: var(--ant-box-shadow-secondary);
-  transform: translateX(100%);
-  transition: transform var(--ant-motion-duration-mid) var(--ant-motion-ease-in-out);
+  background: var(--sa-surface-raised, var(--ant-color-bg-container));
 }
 
-.paneldrawer--open .paneldrawer__panel {
-  transform: none;
-}
-
-.paneldrawer__head {
+.panel__head {
   display: flex;
   align-items: center;
   gap: var(--ant-margin-xs);
-  padding: var(--ant-padding-sm) var(--ant-padding);
+  padding: var(--ant-padding-xs) var(--ant-padding-sm);
   border-bottom: var(--ant-line-width, 1px) solid var(--ant-color-border-secondary);
 }
 
-.paneldrawer__title {
-  font-size: var(--ant-font-size);
+.paneltabs {
+  min-width: 0;
+  max-width: 100%;
 }
 
-.paneldrawer__close {
+.panel__close {
+  flex: none;
   margin-left: auto;
 }
 
-.paneldrawer__body {
+.panel__body {
+  display: flex;
   flex: 1 1 auto;
+  flex-direction: column;
   min-height: 0;
   overflow-y: auto;
-  padding: var(--ant-padding);
+  padding: var(--ant-padding-sm);
 }
 
-.panels {
+.panelpane {
   display: flex;
   flex-direction: column;
-  gap: var(--ant-margin);
-}
-
-.panels__item {
-  display: flex;
-  flex-direction: column;
+  gap: var(--ant-margin-xs);
   min-width: 0;
-  padding: var(--ant-padding-xxs);
-  border: var(--ant-line-width, 1px) solid transparent;
-  border-radius: var(--ant-border-radius);
 }
 
-.panels__item.is-focus {
-  border-color: var(--ant-color-primary-border);
+.panelpane__empty,
+.panelpane__error {
+  margin: 0;
+  font-size: var(--ant-font-size-sm);
+}
+
+.panelpane__link {
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--ant-color-primary);
+  font: inherit;
+  font-size: var(--ant-font-size-sm);
+  cursor: pointer;
+}
+
+/* 目录浏览器：一行路径 + 可滚动的目录列表 + 两个动作按钮。 */
+.browse {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ant-margin-sm);
+}
+
+.browse__bar {
+  display: flex;
+  align-items: center;
+  gap: var(--ant-margin-xs);
+  min-width: 0;
+}
+
+.browse__up {
+  flex: none;
+}
+
+.browse__path {
+  min-width: 0;
+  overflow: hidden;
+  font-family: var(--ant-font-family-code, monospace);
+  font-size: var(--ant-font-size-sm);
+  color: var(--ant-color-text-secondary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.browse__list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ant-margin-xxs);
+  max-height: 320px;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.browse__entry {
+  display: flex;
+  align-items: center;
+  gap: var(--ant-margin-xs);
+  width: 100%;
+  padding: var(--ant-padding-xs) var(--ant-padding-sm);
+  border: var(--ant-line-width, 1px) solid transparent;
+  border-radius: var(--ant-border-radius-sm);
+  background: transparent;
+  color: var(--ant-color-text);
+  font: inherit;
+  font-size: var(--ant-font-size-sm);
+  text-align: left;
+  cursor: pointer;
+}
+
+.browse__entry:hover {
+  border-color: var(--ant-color-border-secondary);
+  background: var(--ant-color-fill-secondary);
+}
+
+.browse__icon {
+  flex: none;
+  color: var(--ant-color-text-tertiary);
+}
+
+.browse__name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.browse__state {
+  display: flex;
+  align-items: center;
+  gap: var(--ant-margin-xs);
+  font-size: var(--ant-font-size-sm);
+}
+
+.browse__error {
+  margin: 0;
+}
+
+.browse__retry {
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--ant-color-primary);
+  font: inherit;
+  font-size: var(--ant-font-size-sm);
+  cursor: pointer;
+}
+
+.browse__foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--ant-margin-xs);
 }
 
 .dock {
@@ -1636,6 +1907,17 @@ onBeforeUnmount(() => {
 
   .layout__side {
     display: none;
+  }
+
+  /* 窄屏：右侧面板改成贴右边的一列浮层，不挤走主区（左栏这时本来就在抽屉里）。 */
+  .layout__panel {
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: var(--ant-z-index-popup-base);
+    width: min(360px, 100%);
+    box-shadow: var(--ant-box-shadow-secondary);
   }
 
   .column {

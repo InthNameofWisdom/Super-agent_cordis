@@ -38,6 +38,8 @@ const makeEntry = (overrides: Partial<SessionEntry> = {}): SessionEntry => ({
   active: false,
   mode: "work",
   permission: "read",
+  // 契约 v1.8.6：/sessions 每行都带 workspace；这里给仓库根，方便覆盖成别的目录。
+  workspace: "C:\\repo",
   ...overrides,
 });
 

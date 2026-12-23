@@ -9,6 +9,7 @@ import {
   DownOutlined,
   EditOutlined,
   EyeOutlined,
+  FolderOutlined,
   PlusOutlined,
   SendOutlined,
   ThunderboltOutlined,
@@ -44,6 +45,11 @@ interface Props {
   placeholder?: string;
   /** 「+」的「暂未实现」提示：开关在父组件，这里只画。 */
   plusNotice?: boolean;
+  /** 工作目录（契约 v1.8.6）：chip 上显示的是目录名，title 是完整路径。 */
+  workspaceLabel?: string;
+  workspaceTitle?: string;
+  /** 会话已开始：工作目录和模式/权限一样固定，chip 只读且不打开浏览器。 */
+  workspaceLocked?: boolean;
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -55,6 +61,9 @@ const props = withDefaults(defineProps<Props>(), {
   modelLabel: "",
   placeholder: "",
   plusNotice: false,
+  workspaceLabel: "",
+  workspaceTitle: "",
+  workspaceLocked: false,
 });
 
 const emit = defineEmits<{
@@ -62,7 +71,11 @@ const emit = defineEmits<{
   (e: "send"): void;
   (e: "perm-change", key: string | number): void;
   (e: "toggle-plus"): void;
+  (e: "open-workspace"): void;
 }>();
+
+/** 还没选过目录时 chip 写功能名；选过就是目录名（父组件给的就是目录名）。 */
+const workspaceText = computed(() => props.workspaceLabel || "工作目录");
 
 /**
  * 高度：一行按 antd 的 control-height-lg（40px）算，首屏三行（120px）、会话非两行（80px）。
@@ -107,6 +120,29 @@ function onSenderValue(value: string): void {
 
 <template>
   <form class="composer" :class="{ hero__composer: isHero }" @submit.prevent="emit('send')">
+    <!--
+      工作目录（Codex 的「选择项目」）：空会话卡片顶部一枚 chip，点开服务端目录浏览器。
+      会话开始后工作目录固定（后端 409），chip 只读——按钮禁用，不再渲染浏览器。
+    -->
+    <div class="composer__top">
+      <button
+        type="button"
+        class="composer__chip composer__workspace"
+        :disabled="workspaceLocked"
+        :title="workspaceTitle || '选择工作目录（默认用仓库根）'"
+        :aria-haspopup="workspaceLocked ? undefined : 'dialog'"
+        aria-label="工作目录"
+        @click="emit('open-workspace')"
+      >
+        <FolderOutlined class="composer__chipIcon" />
+        <span class="composer__chipText">{{ workspaceText }}</span>
+        <DownOutlined v-if="!workspaceLocked" class="composer__chipCaret" />
+      </button>
+      <Typography.Text v-if="workspaceLocked" class="composer__workspaceNote" type="secondary">
+        会话内固定
+      </Typography.Text>
+    </div>
+
     <!-- 首屏卡片：上行一整块无边框输入区 + 下行工具条（「+」/ 权限 chip / 模式·模型 chip / 圆形发送）。 -->
     <Sender
       v-if="isHero"
@@ -238,8 +274,7 @@ function onSenderValue(value: string): void {
   text-align: left;
 }
 
-/* 卡片里的 Sender 只留输入区：内层不再自带描边和灰底，卡片本身才是那层壳。 */
-.hero__composer :deep(.ant-sender) {
+/* 卡片里的 Sender 只留输入区：内层不再自带描边和灰底，卡片本身才是那层壳。 */.hero__composer :deep(.ant-sender) {
   padding: 0;
   border: 0;
   background: transparent;
@@ -282,6 +317,32 @@ function onSenderValue(value: string): void {
 
 .composer__toolsSide {
   margin-left: auto;
+}
+
+/* 工作目录那一行：chip 贴左，右边留一句只读说明（会话内固定）。 */
+.composer__top {
+  display: flex;
+  align-items: center;
+  gap: var(--ant-margin-xs);
+  min-width: 0;
+}
+
+.composer__workspace {
+  cursor: pointer;
+}
+
+.composer__workspace:hover:not(:disabled) {
+  background: var(--ant-color-fill-tertiary);
+}
+
+.composer__workspace:disabled {
+  cursor: default;
+  color: var(--ant-color-text-tertiary);
+}
+
+.composer__workspaceNote {
+  font-size: var(--ant-font-size-sm);
+  color: var(--ant-color-text-tertiary);
 }
 
 /* chip 一律走 token：描边、圆角、次要文字色，小一号字。 */

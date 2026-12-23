@@ -10,11 +10,6 @@ import type { TurnView } from "../src/lib/turnModel";
  * 这里按 props 契约做快照（防回归）——拆完之后三个组件各自能独立渲染到正确形状。
  */
 
-const TAB_OPTIONS: { label: string; value: "chat" | "trace" }[] = [
-  { label: "对话", value: "chat" },
-  { label: "轨迹", value: "trace" },
-];
-
 const mountTopBar = (props: Record<string, unknown> = {}) =>
   mount(TopBar, {
     props: {
@@ -25,8 +20,6 @@ const mountTopBar = (props: Record<string, unknown> = {}) =>
       modeLabel: "执行",
       permission: "write",
       permissionLabel: "工作区内修改",
-      tab: "chat",
-      tabOptions: TAB_OPTIONS,
       ...props,
     },
   });
@@ -66,21 +59,20 @@ describe("TopBar：模式 / 权限两枚只读 Tag", () => {
     expect(wrapper.find(".model").text()).toBe("fake-1");
   });
 
-  it("面板入口按 hasTools 出现，设置入口与标签页恒在", async () => {
-    const chat = mountTopBar();
-    expect(chat.findAll(".topbar__entry")).toHaveLength(1);
-    expect(chat.findAll(".topbar input[type=radio]")).toHaveLength(2);
-    expect(chat.find(".topbar__settings").exists()).toBe(true);
+  it("面板开关与设置入口恒在，顶栏不再有视图 segmented", async () => {
+    const bar = mountTopBar();
+    // M2 瘦身：右上只剩一枚「面板」开关 + 设置齿轮（对话/轨迹、子智能体、用量都搬进了右侧面板的 tab）。
+    expect(bar.findAll(".topbar__panel")).toHaveLength(1);
+    expect(bar.findAll(".topbar input[type=radio]")).toHaveLength(0);
+    expect(bar.find(".topbar__settings").exists()).toBe(true);
+    // 「面板」按钮按 panelOpen 显示按压态，文案就是「面板」（没有假入口）
+    expect(bar.find(".topbar__panel").text()).toBe("面板");
+    expect(bar.find(".topbar__panel").attributes("aria-pressed")).toBe("false");
+    expect(mountTopBar({ panelOpen: true }).find(".topbar__panel").attributes("aria-pressed")).toBe("true");
 
-    const work = mountTopBar({ hasTools: true, agentsLimit: 4, agentsRunningLabel: 2 });
-    expect(work.findAll(".topbar__entry")).toHaveLength(2);
-    expect(work.find(".topbar__entryBadge").text()).toBe("2/4");
-
-    // 面板入口只发事件：状态（panelOpen/panelFocus）还在父组件
-    await work.findAll(".topbar__entry")[1].trigger("click");
-    expect(work.emitted("open-panel")?.[0]).toEqual(["usage"]);
-    await work.findAll(".topbar__entry")[0].trigger("click");
-    expect(work.emitted("open-panel")?.[1]).toEqual(["agents"]);
+    // 面板开关只发事件：panelOpen 这个状态还在父组件
+    await bar.find(".topbar__panel").trigger("click");
+    expect(bar.emitted("toggle-panel")).toHaveLength(1);
   });
 });
 

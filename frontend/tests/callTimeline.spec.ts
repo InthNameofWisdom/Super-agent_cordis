@@ -243,10 +243,12 @@ describe("模式切换", () => {
 
   it("chat 模式隐藏子智能体入口（没有工具就不给假入口）", async () => {
     const { wrapper } = mountPlayground();
-    expect(wrapper.findAll(".topbar__entry")).toHaveLength(2);
+    // M2：「子智能体」是右侧面板的一个 tab —— work 模式在，chat 模式整页不存在。
+    expect(wrapper.find('.panelpane[data-tab="agents"]').exists()).toBe(true);
     await pickMode(wrapper, 0);
     expect(wrapper.find(".status__mode").attributes("data-mode")).toBe("chat");
-    expect(wrapper.findAll(".topbar__entry")).toHaveLength(1);
+    expect(wrapper.find('.panelpane[data-tab="agents"]').exists()).toBe(false);
+    expect(wrapper.find('.panelpane[data-tab="trace"]').exists()).toBe(true);
   });
 });
 
@@ -286,7 +288,8 @@ describe("通话时间轴", () => {
     sse.push(callTurnFrame({ call_id: CALL_ID, role: "merchant", text: "今天下午四点前发出。", at_ms: 5200 }));
     await flushPromises();
 
-    const turns = wrapper.findAll(".call__turn");
+    // M2：同一份通话数据在右侧面板「通话」tab 里也画一遍，这里只数时间线上的那张卡。
+    const turns = wrapper.findAll(".turn .call__turn");
     expect(turns).toHaveLength(2);
     expect(turns[0]?.attributes("data-role")).toBe("assistant");
     expect(turns[0]?.find(".call__who").text()).toBe("助手");
@@ -311,7 +314,7 @@ describe("通话时间轴", () => {
     );
     await flushPromises();
 
-    const players = wrapper.findAll(".call__turn audio");
+    const players = wrapper.findAll(".turn .call__turn audio");
     expect(players).toHaveLength(1);
     expect(players[0]?.attributes("src")).toBe("/voice/audio/" + CALL_ID + "/play_00.wav");
     expect(players[0]?.attributes("controls")).toBeDefined();
@@ -325,8 +328,8 @@ describe("通话时间轴", () => {
     sse.push(callTurnFrame({ call_id: CALL_ID, role: "merchant", text: "喂？", at_ms: 900 }));
     await flushPromises();
 
-    expect(wrapper.findAll(".call__turn")).toHaveLength(1);
-    expect(wrapper.findAll(".call__turn audio")).toHaveLength(0);
+    expect(wrapper.findAll(".turn .call__turn")).toHaveLength(1);
+    expect(wrapper.findAll(".turn .call__turn audio")).toHaveLength(0);
   });
 
   const OUTCOMES: Array<{ outcome: string; copy: string }> = [

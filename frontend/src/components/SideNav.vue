@@ -1,17 +1,42 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
-import { Alert, Button, Collapse, CollapsePanel, Input, message, Modal, Popconfirm, Progress, Segmented, Spin, Tag, Typography } from "ant-design-vue";
-import { DeleteOutlined, EditOutlined, PlusOutlined } from "@ant-design/icons-vue";
+import {
+  Alert,
+  Button,
+  Collapse,
+  CollapsePanel,
+  Dropdown,
+  Input,
+  Menu,
+  message,
+  Modal,
+  Popconfirm,
+  Progress,
+  Segmented,
+  Spin,
+  Tag,
+  Typography,
+} from "ant-design-vue";
+import {
+  DeleteOutlined,
+  EditOutlined,
+  FolderOutlined,
+  HistoryOutlined,
+  PlusOutlined,
+  SettingOutlined,
+} from "@ant-design/icons-vue";
 import { contextBarPercent, formatContext, formatCost, formatCount, formatPercent } from "../lib/usage";
 import { MODE_OPTIONS } from "../lib/call";
 import {
   DELETE_BUSY,
   DELETE_GONE,
+  GROUP_PREVIEW_LIMIT,
   MODE_LABELS,
   deleteConfirmText,
   deleteSession,
   displayTitle,
   formatMessageCount,
+  groupSessionsByWorkspace,
   pruneSessions,
   pruneSuccessText,
   relativeTime,
@@ -20,14 +45,17 @@ import {
   sessionsCapacityLine,
 } from "../lib/sessions";
 import type { SessionEntry } from "../lib/sessions";
+import { applySettingsChoice, settingsMenuItems } from "../theme/settingsMenu";
 import type { AgentMode, SessionStats } from "../types";
-import type { HealthState, TurnHistoryItem, TurnStatus } from "../viewModels";
+import type { TurnHistoryItem, TurnStatus } from "../viewModels";
 
-/** 左栏 = 工作区信息 + 会话历史（后端 /sessions）+ 折叠的本会话回合。 */
+/**
+ * 左栏（M2，Codex 式）：最上方三个入口（新聊天 / 会话历史 / 设置）+ 「项目」按工作目录分组的会话
+ * + 「最近」不分组的时间倒序 + 折叠的本会话回合 + 底部上下文占用。
+ * 入口只放**现在真实存在**的功能，不放任何占位或假条目。
+ */
 const props = defineProps<{
   sessionId: string | null;
-  modelLabel: string;
-  health: HealthState;
   turns: TurnHistoryItem[];
   stats: SessionStats | null;
   phase: string;
@@ -47,7 +75,6 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   "select-turn": [key: string];
-  "probe-health": [];
   "new-session": [];
   "select-session": [sessionId: string];
   "retry-sessions": [];
@@ -67,13 +94,9 @@ const STATE_LABEL: Record<TurnStatus, string> = {
 
 /** 「本会话回合」默认折叠，避免左栏两个长列表互相挤。 */
 const turnPanels = ref<string[]>([]);
-
-const healthLabel = computed(() => {
-  if (props.health === "online") return "后端在线";
-  if (props.health === "offline") return "后端离线（发送会失败）";
-  return "探活中…";
-});
-const healthTone = computed(() => (props.health === "offline" ? "warning" : "secondary"));
+/** 新聊天是"还没开始"的当前态：没有 sessionId 就是选中它。 */
+const newChatActive = computed(() => props.sessionId === null);
+const settingsItems = computed(() => settingsMenuItems());
 
 /** /stats 真值（用量面板回报）：没有会话时一律破折号，不编数字。 */
 const barPercent = computed(() => (props.stats ? contextBarPercent(props.stats.context) : 0));
@@ -83,7 +106,7 @@ const costText = computed(() => formatCost(props.stats?.cost ?? null));
 const usagePercent = computed(() => (props.stats ? formatPercent(props.stats.context.percent) : "—"));
 const turnHeader = computed(() => "本会话回合 · " + props.turns.length);
 
-/** 列表顶部按模式筛选：全部 / 对话 / 执行 / 外呼，纯本地过滤，不发新请求。 */
+/** 列表按模式筛选：全部 / 对话 / 执行 / 外呼，纯本地过滤，不发新请求。 */
 type ModeFilter = "all" | AgentMode;
 const MODE_FILTERS: { label: string; value: ModeFilter }[] = [
   { label: "全部", value: "all" },
@@ -101,6 +124,36 @@ const filterLabel = computed(() => (modeFilter.value === "all" ? "全部" : MODE
 
 function pickFilter(value: string | number): void {
   if (value === "all" || value === "chat" || value === "work" || value === "outbound") modeFilter.value = value;
+}
+
+/**
+ * 「项目」= 一个工作目录一组（后端 /sessions 每行都带 workspace，不需要新请求）。
+ * 组内按 updated_at 倒序，默认只露前 5 条；多出来的点「展开显示」，状态只在本组件。
+ */
+const groups = computed(() => groupSessionsByWorkspace(visibleSessions.value));
+const expandedGroups = ref<string[]>([]);
+
+function groupKey(path: string | null): string {
+  return path ?? "";
+}
+
+function groupRows(path: string | null, entries: SessionEntry[]): SessionEntry[] {
+  return expandedGroups.value.includes(groupKey(path)) ? entries : entries.slice(0, GROUP_PREVIEW_LIMIT);
+}
+
+function toggleGroup(path: string | null): void {
+  const key = groupKey(path);
+  expandedGroups.value = expandedGroups.value.includes(key)
+    ? expandedGroups.value.filter((item) => item !== key)
+    : [...expandedGroups.value, key];
+}
+
+/** 「会话历史」入口：把「最近」那一段滚进视线（它一直都在，这里只是跳转，不做隐藏/假数据）。 */
+const recentRef = ref<HTMLElement | null>(null);
+
+function focusHistory(): void {
+  const node = recentRef.value;
+  if (node && typeof node.scrollIntoView === "function") node.scrollIntoView({ block: "start", behavior: "smooth" });
 }
 
 const renameTarget = ref<SessionEntry | null>(null);
@@ -121,7 +174,7 @@ function closeRename(): void {
   renameError.value = "";
 }
 
-/** 标题栏右侧容量信息 + 下方保留策略小字（都用 /sessions 的真值，缺字段不编数字）。 */
+/** 容量信息 + 保留策略小字（都用 /sessions 的真值，缺字段不编数字）。 */
 const capacityLine = computed(() => sessionsCapacityLine(props.sessions.length, props.totalBytes));
 const retentionNote = computed(() => retentionLine(props.retentionDays));
 const pruneDisabled = computed(() => props.retentionDays === 0);
@@ -211,34 +264,74 @@ async function submitRename(): Promise<void> {
 
 <template>
   <div class="side">
-    <div class="side__brand">
-      <Typography.Text class="side__name" strong>Agent Playground</Typography.Text>
-      <Typography.Text class="side__tagline" type="secondary">Vue 3 + TypeScript · 手写 SSE 解析</Typography.Text>
-    </div>
+    <!-- 功能框（Codex 式左上角）：只有现在真实存在的三项，不放占位条目。 -->
+    <nav class="side__nav" aria-label="功能入口">
+      <button
+        type="button"
+        class="side__entry side__new"
+        :class="{ 'is-active': newChatActive }"
+        :disabled="busy"
+        @click="emit('new-session')"
+      >
+        <PlusOutlined class="side__entryIcon" />
+        <span class="side__entryText">新聊天</span>
+      </button>
+      <button type="button" class="side__entry side__history" @click="focusHistory">
+        <HistoryOutlined class="side__entryIcon" />
+        <span class="side__entryText">会话历史</span>
+      </button>
+      <!-- 设置：点开就是顶栏同一份「外观 / 字号 / 密度」菜单，读写 themeStore。 -->
+      <Dropdown :trigger="['click']" placement="topLeft" overlay-class-name="side__settingsOverlay">
+        <button type="button" class="side__entry side__settings" aria-haspopup="menu">
+          <SettingOutlined class="side__entryIcon" />
+          <span class="side__entryText">设置</span>
+        </button>
+        <template #overlay>
+          <Menu class="side__settingsMenu" :items="settingsItems" @click="applySettingsChoice" />
+        </template>
+      </Dropdown>
+    </nav>
 
-    <section class="side__block" aria-label="工作区">
-      <Typography.Text class="side__label" type="secondary">工作区</Typography.Text>
-      <Tag class="side__model" :bordered="false">{{ modelLabel || "模型未就绪" }}</Tag>
-      <div class="side__row">
-        <span class="side__dot" :data-health="health"></span>
-        <Typography.Text class="side__note" :type="healthTone">{{ healthLabel }}</Typography.Text>
-        <span class="side__spacer"></span>
-        <button type="button" class="side__link" @click="emit('probe-health')">重新探测</button>
-      </div>
-      <div class="side__row">
-        <Typography.Text class="side__note" type="secondary">session:</Typography.Text>
-        <code class="side__sid">{{ sessionId ?? "尚未开始" }}</code>
+    <section v-if="groups.length" class="side__projects" aria-label="项目">
+      <Typography.Text class="side__label" type="secondary">项目</Typography.Text>
+      <div v-for="group in groups" :key="group.path ?? '__root__'" class="proj" :data-workspace="group.path ?? ''">
+        <div class="proj__head" :title="group.title">
+          <FolderOutlined class="proj__icon" />
+          <span class="proj__name">{{ group.name }}</span>
+          <span class="proj__count">{{ group.sessions.length }}</span>
+        </div>
+        <ol class="proj__list">
+          <li v-for="entry in groupRows(group.path, group.sessions)" :key="entry.session_id" class="proj__row">
+            <button
+              type="button"
+              class="proj__item"
+              :class="{ 'is-active': entry.session_id === sessionId }"
+              :data-proj-session="entry.session_id"
+              :aria-current="entry.session_id === sessionId ? 'true' : undefined"
+              :disabled="busy"
+              :title="displayTitle(entry)"
+              @click="emit('select-session', entry.session_id)"
+            >
+              <span class="proj__title">{{ displayTitle(entry) }}</span>
+              <span class="proj__meta">{{ relativeTime(entry.updated_at) }}</span>
+            </button>
+            <Spin v-if="switchingTo === entry.session_id" size="small" />
+          </li>
+        </ol>
+        <button
+          v-if="group.sessions.length > GROUP_PREVIEW_LIMIT"
+          type="button"
+          class="proj__more"
+          @click="toggleGroup(group.path)"
+        >
+          {{ expandedGroups.includes(group.path ?? "") ? "收起" : "展开显示" }}
+        </button>
       </div>
     </section>
 
-    <Button class="side__new" type="primary" block :disabled="busy" @click="emit('new-session')">
-      <template #icon><PlusOutlined /></template>
-      新会话
-    </Button>
-
-    <section class="side__sessions" aria-label="会话历史">
+    <section ref="recentRef" class="side__sessions" aria-label="最近">
       <div class="side__row side__head">
-        <Typography.Text class="side__label" type="secondary">会话历史</Typography.Text>
+        <Typography.Text class="side__label" type="secondary">最近</Typography.Text>
         <span class="side__spacer"></span>
         <div class="side__headRight">
           <span class="side__count">{{ capacityLine }}</span>
@@ -423,39 +516,205 @@ async function submitRename(): Promise<void> {
   gap: var(--ant-margin-sm);
   min-height: 100%;
   padding: var(--ant-padding-md);
-  background: var(--ant-color-bg-layout);
+  background: var(--sa-surface, var(--ant-color-bg-layout));
 }
 
-.side__brand {
+/* ── 功能框：三项竖排，一列一个小胶囊（选中那项填充成主色底） ── */
+.side__nav {
   display: flex;
   flex-direction: column;
   gap: var(--ant-margin-xxs);
 }
 
-.side__name {
-  font-size: var(--ant-font-size-lg);
+.side__entry {
+  display: flex;
+  align-items: center;
+  gap: var(--ant-margin-xs);
+  width: 100%;
+  padding: var(--ant-padding-xs) var(--ant-padding-sm);
+  border: var(--ant-line-width, 1px) solid transparent;
+  border-radius: var(--ant-border-radius);
+  background: transparent;
+  color: var(--ant-color-text);
+  font: inherit;
+  font-size: var(--ant-font-size);
+  text-align: left;
+  cursor: pointer;
 }
 
-.side__tagline,
+.side__entry:hover {
+  background: var(--ant-color-fill-secondary);
+}
+
+.side__entry.is-active,
+.side__entry.is-active:hover {
+  border-color: var(--ant-color-primary-border);
+  background: var(--ant-color-primary-bg);
+  color: var(--ant-color-primary);
+  font-weight: 600;
+}
+
+.side__entry:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+.side__entryIcon,
+.side__entryText {
+  flex: none;
+  font-size: var(--ant-font-size);
+}
+
+.side__entryText {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ── 项目：按工作目录分组，组头一行（目录名 + 条数），组内 5 条封顶 ── */
+.side__projects {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ant-margin-xxs);
+  min-height: 0;
+}
+
 .side__label,
 .side__note {
   font-size: var(--ant-font-size-sm);
 }
 
-.side__block,
-.side__sessions {
+.side__label {
+  padding-left: var(--ant-padding-xxs);
+}
+
+.proj {
   display: flex;
   flex-direction: column;
   gap: var(--ant-margin-xxs);
-  padding: var(--ant-padding-xs) var(--ant-padding-sm);
+  padding: var(--ant-padding-xs) var(--ant-padding-sm) var(--ant-padding-xxs);
   border: var(--ant-line-width, 1px) solid var(--ant-color-border-secondary);
   border-radius: var(--ant-border-radius);
   background: var(--ant-color-bg-container);
 }
 
+.proj__head {
+  display: flex;
+  align-items: center;
+  gap: var(--ant-margin-xxs);
+  min-width: 0;
+}
+
+.proj__icon {
+  flex: none;
+  font-size: var(--ant-font-size-sm);
+  color: var(--ant-color-text-tertiary);
+}
+
+.proj__name {
+  min-width: 0;
+  overflow: hidden;
+  font-size: var(--ant-font-size-sm);
+  font-weight: 600;
+  color: var(--ant-color-text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.proj__count {
+  flex: none;
+  margin-left: auto;
+  font-size: var(--ant-font-size-sm);
+  color: var(--ant-color-text-tertiary);
+}
+
+.proj__list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ant-margin-xxs);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.proj__row {
+  display: flex;
+  align-items: center;
+  gap: var(--ant-margin-xxs);
+  min-width: 0;
+}
+
+.proj__item {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: var(--ant-margin-xxs);
+  min-width: 0;
+  overflow: hidden;
+  padding: var(--ant-padding-xxs) var(--ant-padding-xs);
+  border: var(--ant-line-width, 1px) solid transparent;
+  border-radius: var(--ant-border-radius-sm);
+  background: transparent;
+  color: var(--ant-color-text);
+  font: inherit;
+  font-size: var(--ant-font-size-sm);
+  text-align: left;
+  cursor: pointer;
+}
+
+.proj__item:hover {
+  background: var(--ant-color-fill-secondary);
+}
+
+.proj__item.is-active,
+.proj__item.is-active:hover {
+  border-color: var(--ant-color-primary-border);
+  background: var(--ant-color-primary-bg);
+  color: var(--ant-color-primary);
+}
+
+.proj__item:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+.proj__title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.proj__meta {
+  flex: none;
+  margin-left: auto;
+  font-size: var(--ant-font-size-sm);
+  color: var(--ant-color-text-tertiary);
+}
+
+.proj__more {
+  align-self: flex-start;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--ant-color-primary);
+  font: inherit;
+  font-size: var(--ant-font-size-sm);
+  cursor: pointer;
+}
+
+/* ── 最近：不分组的时间倒序（模式徽标弱化成次要色小字） ── */
 .side__sessions {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ant-margin-xxs);
   min-height: 0;
   flex: 1 1 auto;
+  padding: var(--ant-padding-xs) var(--ant-padding-sm);
+  border: var(--ant-line-width, 1px) solid var(--ant-color-border-secondary);
+  border-radius: var(--ant-border-radius);
+  background: var(--ant-color-bg-container);
 }
 
 .side__row {
@@ -469,34 +728,10 @@ async function submitRename(): Promise<void> {
   flex: 1;
 }
 
-.side__new {
-  flex: none;
-}
-
-.side__model {
-  margin: 0;
-  align-self: flex-start;
-  max-width: 100%;
-  overflow: hidden;
-  font-size: var(--ant-font-size-sm);
-  color: var(--ant-color-primary);
-  background: var(--ant-color-primary-bg);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.side__sid {
-  overflow: hidden;
-  font-family: var(--ant-font-family-code, monospace);
-  font-size: var(--ant-font-size-sm);
-  color: var(--ant-color-text);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .side__count {
   font-size: var(--ant-font-size-sm);
   color: var(--ant-color-text-tertiary);
+  white-space: nowrap;
 }
 
 .side__link {
@@ -525,14 +760,6 @@ async function submitRename(): Promise<void> {
   height: var(--ant-size-xxs);
   border-radius: 50%;
   background: var(--ant-color-text-tertiary);
-}
-
-.side__dot[data-health="online"] {
-  background: var(--ant-color-success);
-}
-
-.side__dot[data-health="offline"] {
-  background: var(--ant-color-warning);
 }
 
 .side__state[data-phase="streaming"] .side__dot {
@@ -610,30 +837,28 @@ async function submitRename(): Promise<void> {
   min-width: 0;
 }
 
-/* 模式徽标：三种模式各给一个语义色，全部取 token，不写色值。 */
+/* 「最近」里的模式徽标：更轻——次要色小字，不带底色块（筛选靠文字，不靠色块抢注意力）。 */
 .sess__mode {
   flex: none;
   margin: 0;
   padding: 0 var(--ant-padding-xxs);
+  border: var(--ant-line-width, 1px) solid var(--ant-color-border-secondary);
   font-size: var(--ant-font-size-sm);
   line-height: var(--ant-line-height-sm);
-  color: var(--ant-color-text-secondary);
-  background: var(--ant-color-fill-secondary);
+  color: var(--ant-color-text-tertiary);
+  background: transparent;
 }
 
 .sess__mode[data-mode="chat"] {
-  color: var(--ant-color-info);
-  background: var(--ant-color-info-bg);
+  color: var(--ant-color-text-tertiary);
 }
 
 .sess__mode[data-mode="work"] {
-  color: var(--ant-color-primary);
-  background: var(--ant-color-primary-bg);
+  color: var(--ant-color-text-secondary);
 }
 
 .sess__mode[data-mode="outbound"] {
-  color: var(--ant-color-warning);
-  background: var(--ant-color-warning-bg);
+  color: var(--ant-color-text-secondary);
 }
 
 .side__filter {
@@ -665,6 +890,7 @@ async function submitRename(): Promise<void> {
   white-space: nowrap;
 }
 
+/* 重命名和删除一样平时不出现（不抢注意力），hover / 键盘 focus 才显现。 */
 .sess__rename {
   flex: none;
   align-self: center;
@@ -675,9 +901,17 @@ async function submitRename(): Promise<void> {
   color: var(--ant-color-text-tertiary);
   font-size: var(--ant-font-size-sm);
   cursor: pointer;
+  opacity: 0;
 }
 
-.sess__rename:hover {
+.sess__row:hover .sess__rename,
+.sess__rename:focus,
+.sess__rename:focus-visible {
+  opacity: 1;
+}
+
+.sess__rename:hover,
+.sess__rename:focus-visible {
   border-color: var(--ant-color-border-secondary);
   color: var(--ant-color-primary);
 }
@@ -724,10 +958,6 @@ async function submitRename(): Promise<void> {
   align-items: center;
   justify-content: flex-end;
   gap: var(--ant-margin-xxs);
-}
-
-.side__count {
-  white-space: nowrap;
 }
 
 .side__prune {

@@ -15,6 +15,8 @@ export default defineConfig({
       "/sessions": { target: BACKEND, changeOrigin: true },
       // 契约 §3.9：通话录音 GET /voice/audio/{call_id}/{name}，不代理就是 404。
       "/voice": { target: BACKEND, changeOrigin: true },
+      // 契约 v1.8.6：GET /fs/browse（选工作目录的服务端目录浏览器）。不代理 → Vite 自己 404。
+      "/fs": { target: BACKEND, changeOrigin: true },
     },
   },
   test: {

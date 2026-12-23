@@ -216,8 +216,9 @@ describe("模式只在空会话可选", () => {
     expect(wrapper.find(".hero").exists()).toBe(true);
     expect(wrapper.find(".hero__welcome").text()).toContain("有什么我能帮你的吗？");
     expect(wrapper.find(".topbar__mode").exists()).toBe(false);
-    // 顶栏只剩「对话 / 轨迹」这个视图 segmented，没有任何模式单选项
-    expect(wrapper.findAll(".topbar input[type=radio]")).toHaveLength(2);
+    // M2：顶栏只剩状态灯 / 模式·权限只读 Tag / 模型徽标 / 面板开关，一个单选项都没有
+    // （「对话 / 轨迹」与「子智能体 / 用量 / 通话」搬进了右侧面板的 tab）。
+    expect(wrapper.findAll(".topbar input[type=radio]")).toHaveLength(0);
 
     expect(modeInputs(wrapper)).toHaveLength(3);
     for (const input of modeInputs(wrapper)) expect(input.attributes("disabled")).toBeUndefined();

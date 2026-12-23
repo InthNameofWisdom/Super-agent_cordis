@@ -38,6 +38,11 @@ export interface StreamOptions {
   mode?: AgentMode;
   /** 契约 §3.9：省略 = read（三档 read / write / full）；会话建立后同样不可改（同会话换 permission 是 409）。 */
   permission?: AgentPermission;
+  /**
+   * 契约 v1.8.6：工作目录（绝对路径，会话内不可改）。省略 = 后端仓库根，
+   * 所以"没选目录"时整个字段都不写，既有请求体断言因此不受影响。
+   */
+  workspace?: string;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -254,6 +259,8 @@ export async function* streamAgent(
     if (options.mode) body.mode = options.mode;
     // 同理：read 是后端默认值，不写进 body；只有 write 才带上（既有断言因此不受影响）。
     if (options.permission) body.permission = options.permission;
+    // v1.8.6：只有显式选过目录才带 workspace（仓库根是后端默认值，不写进 body）。
+    if (options.workspace) body.workspace = options.workspace;
     const init: RequestInit = {
       method: "POST",
       headers: { "Content-Type": "application/json", Accept: "text/event-stream" },

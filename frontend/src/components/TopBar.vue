@@ -1,34 +1,15 @@
 <script setup lang="ts">
-import { computed, h } from "vue";
-import { Button, Dropdown, Menu, Segmented, Tag } from "ant-design-vue";
-import type { MenuProps } from "ant-design-vue";
-import {
-  BarChartOutlined,
-  CheckOutlined,
-  MenuOutlined,
-  SettingOutlined,
-  StopOutlined,
-  TeamOutlined,
-} from "@ant-design/icons-vue";
-import {
-  DENSITY_KEYS,
-  DENSITY_LABELS,
-  FONT_SIZE_KEYS,
-  FONT_SIZE_LABELS,
-  THEME_MODES,
-  THEME_MODE_LABELS,
-  prefs,
-  setDensity,
-  setFontSize,
-  setThemeMode,
-} from "../theme/themeStore";
-import type { DensityKey, FontSizeKey, ThemeMode } from "../theme/themeStore";
+import { computed } from "vue";
+import { Button, Dropdown, Menu, Tag } from "ant-design-vue";
+import { MenuOutlined, ProfileOutlined, SettingOutlined, StopOutlined } from "@ant-design/icons-vue";
+import { applySettingsChoice, settingsMenuItems } from "../theme/settingsMenu";
 import type { AgentPermission } from "../lib/permission";
 import type { AgentMode } from "../types";
 
 /**
- * 顶栏：状态灯、模式/权限两枚只读 Tag、模型徽标、右侧面板入口、设置入口。
- * 全部是 props 进 / emits 出——顶栏不持有本会话的任何状态。
+ * 顶栏（M2 瘦身）：状态灯、模式/权限两枚只读 Tag、模型徽标、右侧面板开关、设置齿轮、取消。
+ * 「对话/轨迹」与「子智能体/用量/通话」都搬进了右侧面板的 tab —— 顶栏只留"本会话是什么状态"。
+ * 全部是 props 进 / emits 出：顶栏不持有本会话的任何状态。
  */
 interface Props {
   /** 当前回合阶段：状态灯的颜色与文案都由它决定。 */
@@ -44,13 +25,8 @@ interface Props {
   permission: AgentPermission;
   permissionLabel: string;
   permissionLockHint?: string;
-  tab: "chat" | "trace";
-  tabOptions: { label: string; value: "chat" | "trace" }[];
-  hasTools?: boolean;
-  agentsLimit?: number;
-  agentsRunningLabel?: number;
+  /** 右侧面板是否展开：面板开关按钮的按压态。 */
   panelOpen?: boolean;
-  panelFocus?: "usage" | "agents";
   streaming?: boolean;
 }
 
@@ -59,62 +35,18 @@ withDefaults(defineProps<Props>(), {
   modeLocked: false,
   modeLockHint: undefined,
   permissionLockHint: undefined,
-  hasTools: false,
-  agentsLimit: 0,
-  agentsRunningLabel: 0,
   panelOpen: false,
-  panelFocus: "usage",
   streaming: false,
 });
 
 const emit = defineEmits<{
   (e: "open-nav"): void;
-  (e: "switch-tab", value: string | number): void;
-  (e: "open-panel", tab: "usage" | "agents"): void;
+  (e: "toggle-panel"): void;
   (e: "cancel"): void;
 }>();
 
-/**
- * 外观 / 字号 / 密度都在 themeStore 里（用户偏好，不属于会话状态），
- * 所以设置下拉直接读写 store，不经父组件转发。
- * 注意 ant-design-vue 4.2.6 的 Dropdown `:menu` 不生效，必须走 `#overlay` + <Menu :items>。
- */
-const settingsItems = computed<MenuProps["items"]>(() => [
-  {
-    type: "group" as const,
-    label: "外观",
-    children: THEME_MODES.map((mode) => ({
-      key: `appearance:${mode}`,
-      label: THEME_MODE_LABELS[mode],
-      icon: prefs.mode === mode ? h(CheckOutlined) : undefined,
-    })),
-  },
-  {
-    type: "group" as const,
-    label: "字号",
-    children: FONT_SIZE_KEYS.map((size) => ({
-      key: `font-size:${size}`,
-      label: FONT_SIZE_LABELS[size],
-      icon: prefs.fontSize === size ? h(CheckOutlined) : undefined,
-    })),
-  },
-  {
-    type: "group" as const,
-    label: "密度",
-    children: DENSITY_KEYS.map((density) => ({
-      key: `density:${density}`,
-      label: DENSITY_LABELS[density],
-      icon: prefs.density === density ? h(CheckOutlined) : undefined,
-    })),
-  },
-]);
-
-function onSettingsClick(info: { key: string | number }): void {
-  const [group, value] = String(info.key).split(":");
-  if (group === "appearance") setThemeMode(value as ThemeMode);
-  else if (group === "font-size") setFontSize(value as FontSizeKey);
-  else if (group === "density") setDensity(value as DensityKey);
-}
+/** 菜单勾选态读 themeStore（用户偏好，不属于会话状态），所以设置入口直接写 store。 */
+const settingsItems = computed(() => settingsMenuItems());
 </script>
 
 <template>
@@ -126,7 +58,7 @@ function onSettingsClick(info: { key: string | number }): void {
       <Tag class="pill" :data-phase="phase" :bordered="false">{{ statusLabel }}</Tag>
       <Tag v-if="modelLabel" class="model" :bordered="false">{{ modelLabel }}</Tag>
       <!--
-        顶栏不再放模式切换控件：选模式是「开新会话」的动作，放在空会话首屏正中更显眼。
+        顶栏不放模式切换控件：选模式是「开新会话」的动作，放在空会话首屏正中更显眼。
         这里只留一枚极小的只读文字，会话中也能随时看到自己是哪种模式；交互边界交给首屏。
       -->
       <Tag class="topbar__modeTag" :bordered="false" :data-mode="mode" :title="modeLocked ? modeLockHint : undefined">
@@ -145,28 +77,22 @@ function onSettingsClick(info: { key: string | number }): void {
       </Tag>
     </div>
     <span class="spacer"></span>
-    <Segmented class="topbar__tabs" :value="tab" :options="tabOptions" @change="emit('switch-tab', $event)" />
+    <!--
+      右侧面板开关：轨迹 / 子智能体 / 用量 / 通话 四个 tab 都收在面板里（Alt+1..4 切，Esc 收）。
+      按钮只报告"我要折叠/展开"，开关状态仍在父组件。
+    -->
     <Button
-      v-if="hasTools"
-      class="topbar__entry"
-      :type="panelOpen && panelFocus === 'agents' ? 'primary' : 'default'"
-      @click="emit('open-panel', 'agents')"
+      class="topbar__panel"
+      :type="panelOpen ? 'primary' : 'default'"
+      :aria-pressed="panelOpen"
+      aria-label="右侧面板"
+      title="右侧面板（Alt+1..4 切换，Esc 收起）"
+      @click="emit('toggle-panel')"
     >
-      <template #icon><TeamOutlined /></template>
-      子智能体
-      <Tag v-if="agentsLimit > 0" class="topbar__entryBadge" :bordered="false">
-        {{ agentsRunningLabel }}/{{ agentsLimit }}
-      </Tag>
+      <template #icon><ProfileOutlined /></template>
+      面板
     </Button>
-    <Button
-      class="topbar__entry"
-      :type="panelOpen && panelFocus === 'usage' ? 'primary' : 'default'"
-      @click="emit('open-panel', 'usage')"
-    >
-      <template #icon><BarChartOutlined /></template>
-      用量与上下文
-    </Button>
-    <Button danger :disabled="!streaming" @click="emit('cancel')">
+    <Button class="topbar__cancel" danger :disabled="!streaming" @click="emit('cancel')">
       <template #icon><StopOutlined /></template>
       取消
     </Button>
@@ -175,7 +101,7 @@ function onSettingsClick(info: { key: string | number }): void {
         <template #icon><SettingOutlined /></template>
       </Button>
       <template #overlay>
-        <Menu class="topbar__settingsMenu" :items="settingsItems" @click="onSettingsClick" />
+        <Menu class="topbar__settingsMenu" :items="settingsItems" @click="applySettingsChoice" />
       </template>
     </Dropdown>
   </header>
@@ -204,8 +130,8 @@ function onSettingsClick(info: { key: string | number }): void {
   min-width: 0;
 }
 
-.topbar__tabs,
-.topbar__entry,
+.topbar__panel,
+.topbar__cancel,
 .topbar__settings {
   flex: none;
 }
@@ -240,21 +166,12 @@ function onSettingsClick(info: { key: string | number }): void {
   background: var(--sa-warn-bg, var(--ant-color-warning-bg));
 }
 
-.topbar__entryBadge {
-  margin: 0 0 0 var(--ant-margin-xxs);
-  padding: 0 var(--ant-padding-xxs);
-  font-size: var(--ant-font-size-sm);
-  color: var(--ant-color-primary);
-  background: var(--ant-color-primary-bg);
-}
-
 .spacer {
   flex: 1;
 }
 
 .pill,
-.model,
-.badge {
+.model {
   margin: 0;
   font-size: var(--ant-font-size-sm);
 }
@@ -287,11 +204,6 @@ function onSettingsClick(info: { key: string | number }): void {
 .model {
   color: var(--ant-color-primary);
   background: var(--ant-color-primary-bg);
-}
-
-.badge {
-  color: var(--ant-color-text-secondary);
-  background: var(--ant-color-fill-secondary);
 }
 
 /* <1024px：左栏折叠进抽屉，主区全宽；顶栏那枚汉堡按钮才出现。 */
