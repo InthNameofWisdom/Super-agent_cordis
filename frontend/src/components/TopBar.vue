@@ -92,7 +92,19 @@ const settingsItems = computed(() => settingsMenuItems());
       <template #icon><ProfileOutlined /></template>
       面板
     </Button>
-    <Button class="topbar__cancel" danger :disabled="!streaming" @click="emit('cancel')">
+    <!--
+      停止按钮：流式中是唯一的实心红主按钮（type=primary + danger），不流式就是一枚禁用的灰按钮 ——
+      和旁边的「面板」开关、设置齿轮在形状与重量上都分得开。
+    -->
+    <Button
+      class="topbar__cancel"
+      danger
+      :type="streaming ? 'primary' : 'default'"
+      :disabled="!streaming"
+      :title="streaming ? '停止本轮输出（后端会收到 abort）' : '当前没有在跑的回合'"
+      aria-label="停止本轮输出"
+      @click="emit('cancel')"
+    >
       <template #icon><StopOutlined /></template>
       取消
     </Button>
@@ -134,6 +146,14 @@ const settingsItems = computed(() => settingsMenuItems());
 .topbar__cancel,
 .topbar__settings {
   flex: none;
+}
+
+/*
+ * 停止按钮不做过场：流式一开始它就得是那枚实心红主按钮。
+ * 保留 antd 的 0.2s 过渡会让「灰→红」被拖住（还没过渡完这一轮就结束了），所以这里直接切换。
+ */
+.topbar__cancel {
+  transition: none;
 }
 
 /* 顶栏那枚极小的只读模式文字：和状态标签同字号，弱化成辅助信息而不是控件。 */

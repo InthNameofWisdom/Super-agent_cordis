@@ -254,6 +254,7 @@ const turnViews = computed<TurnView[]>(() =>
     ended: turn.ended,
     rows: buildRows(turn),
     toolSteps: turn.blocks.filter((block) => block.kind === "tool" || block.kind === "toolResult").length,
+    status: turn.status,
   })),
 );
 /**
@@ -770,6 +771,17 @@ function resendQueued(): void {
   void send();
 }
 
+/**
+ * 整轮失败后的「重试这一轮」：把那一轮原来的 prompt 原样再发一次。
+ * 走的就是 send 这一条发送路径（同一个输入框、同一份请求体），不另开一条特供的重试接口。
+ */
+function retryTurn(text: string): void {
+  const trimmed = text.trim();
+  if (!trimmed || isStreaming.value) return;
+  prompt.value = trimmed;
+  void send();
+}
+
 async function steer(): Promise<void> {
   const text = steerText.value.trim();
   const id = sessionId.value;
@@ -1186,6 +1198,7 @@ onBeforeUnmount(() => {
               :streaming="isStreaming"
               @answer-question="answerQuestion"
               @fail-question="failQuestion"
+              @retry="retryTurn"
             />
 
             <div v-else class="empty hero" :data-mode="mode" :data-permission="effectivePermission">

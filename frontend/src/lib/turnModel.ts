@@ -91,6 +91,11 @@ export interface TurnView {
   rows: Row[];
   /** 这一回合的工具步骤数（历史回放要给出"用了几次工具"，不只画卡片）。 */
   toolSteps: number;
+  /**
+   * 这一轮的终态（来自 SSE：done / error 帧）。只有 error 才在回合下给「重试」——
+   * 可选是因为历史回放的视图模型与部分测试只造展示字段，缺省一律按"不是失败"处理。
+   */
+  status?: TurnStatus;
 }
 
 /** ThoughtChain 的一项：状态交给链去画图标，内容用我们自己的工具卡。 */

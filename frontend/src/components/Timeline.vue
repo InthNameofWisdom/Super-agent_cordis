@@ -1,7 +1,10 @@
 <script setup lang="ts">
-import { Alert, Typography } from "ant-design-vue";
+import { Alert, Button, Typography } from "ant-design-vue";
 import { Bubble, ThoughtChain } from "ant-design-x-vue";
+import { HistoryOutlined, MessageOutlined } from "@ant-design/icons-vue";
 import CallPanel from "./CallPanel.vue";
+import EmptyState from "./EmptyState.vue";
+import MessageText from "./MessageText.vue";
 import QuestionCard from "./QuestionCard.vue";
 import { HISTORY_GONE_COPY } from "../lib/sessions";
 import { chainItems } from "../lib/turnModel";
@@ -9,7 +12,8 @@ import type { QuestionBlock, TurnView } from "../lib/turnModel";
 import type { AgentMode } from "../types";
 
 /**
- * 回合时间线：消息、工具步骤计数、两种空态（加载中 / 记录已不在磁盘上）。
+ * 回合时间线：消息、工具步骤、流式指示、整轮失败的重试，以及统一视觉的三种空态
+ * （加载骨架 / 记录已不在磁盘上 / 还没有回合）。
  * 纯展示：turns 与 loading/historyMissing 都是 props，本组件不持有任何会话状态。
  */
 interface Props {
@@ -26,7 +30,7 @@ interface Props {
   streaming?: boolean;
 }
 
-withDefaults(defineProps<Props>(), {
+const props = withDefaults(defineProps<Props>(), {
   loading: false,
   historyMissing: false,
   sessionId: null,
@@ -39,28 +43,44 @@ withDefaults(defineProps<Props>(), {
 const emit = defineEmits<{
   (e: "answer-question", block: QuestionBlock, detail: string): void;
   (e: "fail-question", block: QuestionBlock, detail: string): void;
-  (e: "retry"): void;
+  /** 整轮失败后重试：把这一轮原来的 prompt 原样再发一次。 */
+  (e: "retry", prompt: string): void;
 }>();
+
+/** 正在流式输出的那一轮：全局在流式 + 这一轮还没 ended（两个都是 props 里的真值）。 */
+function isStreamingTurn(view: TurnView): boolean {
+  return props.streaming && !view.ended;
+}
 </script>
 
 <template>
-  <div v-if="loading" class="historyloading" data-testid="history-loading" aria-live="polite">
-    <span class="historyloading__bar"></span>
-    <span class="historyloading__bar historyloading__bar--short"></span>
-    <span class="historyloading__text">加载中…</span>
-  </div>
+  <!-- 三种空态共用 EmptyState 这一套视觉：图标 + 一句主文案 + 一句说明 + 可选按钮。 -->
+  <EmptyState
+    v-if="loading"
+    data-testid="history-loading"
+    skeleton
+    title="加载中…"
+    description="正在把这条会话的回合记录读回来。"
+  />
   <!-- 记录已不在磁盘上：只读空态，绝不是"新会话首屏"。 -->
-  <div v-else-if="historyMissing" class="historymissing" data-testid="history-missing">
-    <Typography.Text class="historymissing__title" strong>没有可回放的历史</Typography.Text>
-    <Typography.Text class="historymissing__body" type="secondary">
-      {{ HISTORY_GONE_COPY }}
-    </Typography.Text>
-    <Typography.Text class="historymissing__hint" type="secondary">
-      会话 id 仍是 {{ sessionId }}：这条会话仍然可以继续对话，只是本地磁盘上已经没有它的旧记录了。
-    </Typography.Text>
-  </div>
+  <EmptyState
+    v-else-if="historyMissing"
+    data-testid="history-missing"
+    title="没有可回放的历史"
+    :description="HISTORY_GONE_COPY"
+    :note="`会话 id 仍是 ${sessionId}：这条会话仍然可以继续对话，只是本地磁盘上已经没有它的旧记录了。`"
+  >
+    <template #icon><HistoryOutlined /></template>
+  </EmptyState>
   <ol v-else-if="turns.length" class="thread">
-    <li v-for="view in turns" :key="view.key" class="turn" :data-turn="view.key" :data-tool-steps="view.toolSteps">
+    <li
+      v-for="view in turns"
+      :key="view.key"
+      class="turn"
+      :data-turn="view.key"
+      :data-tool-steps="view.toolSteps"
+      :data-turn-status="view.status ?? 'done'"
+    >
       <Bubble v-if="view.prompt" class="turn__prompt" placement="end">
         <template #content>
           <p class="turn__promptText">{{ view.prompt }}</p>
@@ -76,8 +96,11 @@ const emit = defineEmits<{
         <template v-for="row in view.rows" :key="row.key">
           <Bubble v-if="row.kind === 'text'" class="block" placement="start" variant="borderless">
             <template #content>
-              <pre v-if="row.block.kind === 'text'" class="text">{{ row.block.text }}</pre>
-              <pre v-else class="reasoning">{{ row.block.text }}</pre>
+              <MessageText
+                v-if="row.block.kind === 'text' || row.block.kind === 'reasoning'"
+                :text="row.block.text"
+                :reasoning="row.block.kind === 'reasoning'"
+              />
             </template>
           </Bubble>
           <ThoughtChain v-else-if="row.kind === 'chain'" class="chain" :items="chainItems(row.items)" />
@@ -117,11 +140,29 @@ const emit = defineEmits<{
         </template>
       </div>
 
-      <Typography.Text v-if="!view.rows.length && streaming" class="waiting" type="secondary">
-        等待首包…
-      </Typography.Text>
+      <!-- 流式指示：轻量（三点 + 一句），不是闪烁光标；停止按钮在顶栏「取消」。 -->
+      <div v-if="isStreamingTurn(view)" class="streaming" data-testid="streaming-indicator" aria-live="polite">
+        <span class="streaming__dots" aria-hidden="true"><i></i><i></i><i></i></span>
+        <span class="streaming__text">{{ view.rows.length ? "正在输出…" : "等待首包…" }}</span>
+      </div>
+
+      <!-- 整轮失败才给重试：依据是后端 error 帧把这一轮标成了 status=error，不自己猜。 -->
+      <div v-if="view.status === 'error' && view.prompt" class="turn__retry">
+        <Button class="turn__retryBtn" size="small" data-testid="turn-retry" @click="emit('retry', view.prompt)">
+          重试这一轮
+        </Button>
+      </div>
     </li>
   </ol>
+  <!-- 正常列表的空态：不是加载、也不是记录丢失，就是还没有任何回合。 -->
+  <EmptyState
+    v-else
+    data-testid="history-empty"
+    title="还没有回合"
+    description="发一条消息，工具步骤、提问卡片和回答都会出现在这条时间线上。"
+  >
+    <template #icon><MessageOutlined /></template>
+  </EmptyState>
 </template>
 
 <style scoped>
@@ -159,66 +200,61 @@ const emit = defineEmits<{
   font-size: var(--ant-font-size-sm);
 }
 
-/* 切换会话中的骨架：两条占位条 + 「加载中…」，只占位不承诺内容。 */
-.historyloading {
-  display: flex;
-  flex-direction: column;
-  gap: var(--ant-margin-sm);
-  width: 100%;
-}
-
-.historyloading__bar {
-  height: var(--ant-control-height-sm, var(--ant-control-height));
-  border-radius: var(--ant-border-radius);
-  background: var(--ant-color-fill-secondary);
-}
-
-.historyloading__bar--short {
-  width: 60%;
-}
-
-.historyloading__text {
+/* 流式指示：助手侧一枚轻量小条，三点同步呼吸（不做光标闪烁），reduced-motion 下静止。 */
+.streaming {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--ant-margin-xs);
+  align-self: flex-start;
   color: var(--ant-color-text-secondary);
   font-size: var(--ant-font-size-sm);
 }
 
-/* 记录已不在磁盘上：一张安静的说明卡，明确"没有可回放的历史"，不冒充首屏。 */
-.historymissing {
-  display: flex;
-  flex-direction: column;
+.streaming__dots {
+  display: inline-flex;
   gap: var(--ant-margin-xxs);
-  padding: var(--ant-padding-lg);
-  border: var(--ant-line-width, 1px) solid var(--sa-border-subtle, var(--ant-color-border-secondary));
-  border-radius: var(--ant-border-radius-lg, var(--ant-border-radius));
-  background: var(--sa-surface-raised, var(--ant-color-bg-container));
 }
 
-.historymissing__title,
-.historymissing__body,
-.historymissing__hint {
-  margin: 0;
+.streaming__dots i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ant-color-primary);
+  animation: streaming-pulse 1.2s ease-in-out infinite;
 }
 
-.historymissing__hint {
-  font-size: var(--ant-font-size-sm);
+.streaming__dots i:nth-child(2) {
+  animation-delay: 0.2s;
+}
+
+.streaming__dots i:nth-child(3) {
+  animation-delay: 0.4s;
+}
+
+@keyframes streaming-pulse {
+  0%,
+  100% {
+    opacity: 0.25;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .streaming__dots i {
+    animation: none;
+    opacity: 0.6;
+  }
+}
+
+/* 重试：整轮失败后唯一的主操作，落在这一轮的正下方。 */
+.turn__retry {
+  align-self: flex-start;
 }
 
 .block {
   max-width: 100%;
-}
-
-.text,
-.reasoning {
-  margin: 0;
-  font-family: inherit;
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
-.reasoning {
-  font-size: var(--ant-font-size-sm);
-  font-style: italic;
-  color: var(--ant-color-text-secondary);
 }
 
 .chain {
@@ -236,8 +272,7 @@ const emit = defineEmits<{
   min-width: 0;
 }
 
-.block__error,
-.waiting {
+.block__error {
   margin: 0;
   font-size: var(--ant-font-size-sm);
 }
