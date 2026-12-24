@@ -1,4 +1,5 @@
 import type { AutoCompactionResult, CompactResult, SessionStats } from "../types";
+import { readJsonBody } from "./readBody";
 import {
   decodeAutoCompaction,
   decodeCompactResult,
@@ -6,10 +7,12 @@ import {
   describeUsageDecodeFailure,
   describeUsageHttpFailure,
   describeUsageNetworkFailure,
+  describeUsageReadFailure,
 } from "./usage";
 import type { UsageAction } from "./usage";
 
-export type ApiFailureKind = "http" | "network" | "decode";
+/** read = 读响应体时抛了；json = 响应体不是合法 JSON；decode = 合法 JSON 但形状不符。 */
+export type ApiFailureKind = "http" | "network" | "decode" | "read" | "json";
 
 export interface ApiFailure {
   kind: ApiFailureKind;
@@ -23,14 +26,6 @@ const baseOf = (apiBase: string): string => apiBase.replace(/\/+$/, "");
 
 const sessionUrl = (apiBase: string, sessionId: string, suffix: string): string =>
   `${baseOf(apiBase)}/agent/${encodeURIComponent(sessionId)}${suffix}`;
-
-async function readJson(response: Response): Promise<unknown> {
-  try {
-    return (await response.json()) as unknown;
-  } catch {
-    return null;
-  }
-}
 
 async function request<T>(
   url: string,
@@ -47,7 +42,14 @@ async function request<T>(
   if (!response.ok) {
     return { ok: false, error: { kind: "http", status: response.status, message: describeUsageHttpFailure(action, response.status) } };
   }
-  const data = decode(await readJson(response));
+  const body = await readJsonBody(response);
+  if (!body.ok) {
+    return {
+      ok: false,
+      error: { kind: body.kind, status: response.status, message: describeUsageReadFailure(action, body.kind, body.reason) },
+    };
+  }
+  const data = decode(body.payload);
   if (data === null) {
     return { ok: false, error: { kind: "decode", status: response.status, message: describeUsageDecodeFailure(action) } };
   }

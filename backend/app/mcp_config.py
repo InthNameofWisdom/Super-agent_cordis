@@ -41,9 +41,10 @@ SERVERS: tuple[tuple[str, str, int], ...] = (
     ("cordis", "backend/mcp/cordis_server.py", 60_000),
     # 联网检索（契约 v1.3 P1）：一次检索是秒级的，60s 已经远超上游超时（默认 8s）。
     ("search", "backend/mcp/search_server.py", 60_000),
-    # 工作区内写工具（契约 v1.8.3 §3.9）：**只在 permission=write / full 时出现**。SDK 自带的
-    # write/edit 不做 cwd 约束，所以写盘能力只能由这个自带路径校验的 server 提供（见 modes.py）。
-    # 超时 600s：越界写会经 `POST /internal/questions` 弹给用户确认（docs/plan-ui.md §7.5.3），
+    # 工作区内的读写工具（契约 v1.8.3 §3.9 + §0.21）：**work/outbound 的三档权限都挂**。
+    # SDK 自带的 write/edit/read/ls/grep/find 都不做 cwd 约束，所以读和写都只能由这个自带路径
+    # 校验的 server 提供；read 档只是拿不到 fs_write/fs_edit（`FS_ALLOW_WRITE=0`，见 _server_env）。
+    # 超时 600s：越界访问会经 `POST /internal/questions` 弹给用户确认（docs/plan-ui.md §7.5.3），
     # 而人在想的时候工具调用不能先被 SDK 判死 —— 后端问题 TTL 300s < fs 的询问 HTTP 超时 540s
     # < 这里的 600s，与 shell 同一条阶梯（shell 多一档命令自身 300s，所以它要 900s）。
     (modes.FS_SERVER, "backend/mcp/fs_server.py", 600_000),
@@ -73,6 +74,8 @@ SHELL_ASK_ENV = "MCP_ASK_BACKEND_URL"
 # `backend/mcp/fs_server.py` 的 WRITE_ROOT_ENV、`backend/mcp/shell_server.py` 的 ROOT_ENV。
 FS_ROOT_ENV = "FS_WRITE_ROOT"
 SHELL_ROOT_ENV = "SHELL_ROOT"
+# fs 的写工具开关（§0.21）：read 档 = "0"（只有 fs_read/fs_ls/fs_grep/fs_find），write/full = "1"。
+FS_ALLOW_WRITE_ENV = "FS_ALLOW_WRITE"
 # 后端自己的回环地址：本仓库的约定端口是 8000（与 ask_server 的 DEFAULT_BACKEND 一致）。
 DEFAULT_BACKEND_URL = "http://127.0.0.1:8000"
 
@@ -110,23 +113,31 @@ def _script_for(key: str, overrides: dict[str, str]) -> str:
     return voice_script() if key == modes.VOICE_SERVER else SERVER_TABLE[key][0]
 
 
-def _server_env(key: str, workspace: Path) -> dict[str, str] | None:
+def _server_env(key: str, workspace: Path, permission: str = modes.DEFAULT_PERMISSION) -> dict[str, str] | None:
     """`fs`/`shell` 的根与确认通道由**生成配置的人**钉死：子进程读到的是绝对路径与 URL，
     而不是靠 cwd 或默认值猜。
 
     `.mcp.json` 的 `env` 是"额外注入/覆盖"（docs/sdk-notes §20），子进程本来也继承后端环境；
-    显式写进来是为了让"根是哪儿 / 确认发到哪儿"在这份快照里可查——排查"为什么写不进去"
-    和"为什么命令被拒"时，第一个要看的就是它。
+    显式写进来是为了让"根是哪儿 / 确认发到哪儿 / 能不能写"在这份快照里可查——排查
+    "为什么写不进去"和"为什么命令被拒"时，第一个要看的就是它。
 
     **根 = 本会话的工作目录**（docs/plan-ui.md §7.5.2），不是仓库根：会话级 workspace 才是
     fs 与 shell 的边界。两个 server 各用自己已有的那个变量名装同一个目录 —— 多造一个名字就
     多一处能漂的地方。
 
-    两个 server 也都拿到 `MCP_ASK_BACKEND_URL`：写盘/执行越出工作目录时要经
+    两个 server 也都拿到 `MCP_ASK_BACKEND_URL`：读写/执行越出工作目录时要经
     `POST /internal/questions` 向用户申请（§7.5.3），没这个 URL 就是 fail closed。
+
+    `FS_ALLOW_WRITE`：**permission 档位的唯一落地点**（§0.21）。read → "0"（fs 只发 4 个只读
+    工具），write/full → "1"（多出 fs_write/fs_edit）。写死成 "0"/"1" 而不是省略，是为了让
+    "这台会话能不能写"在快照里可查，也不受后端环境里恰好有个同名变量影响。
     """
     if key == modes.FS_SERVER:
-        return {FS_ROOT_ENV: str(workspace), SHELL_ASK_ENV: ask_backend_url()}
+        return {
+            FS_ROOT_ENV: str(workspace),
+            SHELL_ASK_ENV: ask_backend_url(),
+            FS_ALLOW_WRITE_ENV: "1" if permission in (modes.WRITE, modes.FULL) else "0",
+        }
     if key == modes.SHELL_SERVER:
         return {SHELL_ROOT_ENV: str(workspace), SHELL_ASK_ENV: ask_backend_url()}
     return None
@@ -150,6 +161,7 @@ def render_mcp_config(
     python = str(interpreter or sys.executable)
     root = repo_root(backend_dir)
     ws = Path(workspace).resolve() if workspace else root
+    perm = modes.normalize_permission(permission)
     wanted: Sequence[str] = (
         tuple(servers) if servers is not None else server_names(mode, permission)
     )
@@ -169,7 +181,7 @@ def render_mcp_config(
             "args": [relative],
             "requestTimeoutMs": timeout_ms,
         }
-        env = _server_env(key, ws)
+        env = _server_env(key, ws, perm)
         if env:
             entry["env"] = env
         rendered[key] = entry

@@ -1,4 +1,5 @@
 import { decodeAgentsSnapshot } from "./agents";
+import { readJsonBody } from "./readBody";
 import type { AgentsSnapshot } from "../types";
 
 export type AgentsFetchResult =
@@ -23,13 +24,9 @@ export async function fetchAgents(
     return { ok: false, status: null };
   }
   if (!response.ok) return { ok: false, status: response.status };
-  let payload: unknown;
-  try {
-    payload = (await response.json()) as unknown;
-  } catch {
-    return { ok: false, status: response.status };
-  }
-  const data = decodeAgentsSnapshot(payload);
+  const body = await readJsonBody(response);
+  if (!body.ok) return { ok: false, status: response.status };
+  const data = decodeAgentsSnapshot(body.payload);
   if (!data) return { ok: false, status: response.status };
   return { ok: true, data };
 }

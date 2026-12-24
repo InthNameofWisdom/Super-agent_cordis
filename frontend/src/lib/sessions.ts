@@ -7,6 +7,7 @@
 import { DEFAULT_AGENT_MODE, MODE_OPTIONS, isAgentMode } from "./call";
 import { decodePermission, isAgentPermission } from "./permission";
 import type { AgentPermission } from "./permission";
+import { describeBodyFailure, readJsonBody } from "./readBody";
 import type { AgentMode } from "../types";
 
 export interface SessionEntry {
@@ -451,18 +452,18 @@ export function describeSessionsDecodeFailure(action: SessionsAction): string {
   return ACTION_LABELS[action] + `失败：响应形状不符合契约 ${section}`;
 }
 
+/**
+ * 「还没走到形状校验」的两种失败：读 body 时抛了 / 读到了但不是 JSON。
+ * 必须与 describeSessionsDecodeFailure 分开——把读 body 失败说成"形状不符合契约"就是误导。
+ */
+export function describeSessionsReadFailure(action: SessionsAction, kind: "read" | "json", reason: string): string {
+  return describeBodyFailure(`${ACTION_LABELS[action]}失败：`, kind, reason);
+}
+
 function baseOf(apiBase: string): string {
   let out = apiBase;
   while (out.endsWith("/")) out = out.slice(0, -1);
   return out;
-}
-
-async function readJson(response: Response): Promise<unknown> {
-  try {
-    return (await response.json()) as unknown;
-  } catch {
-    return null;
-  }
 }
 
 async function readDetail(response: Response): Promise<string> {
@@ -492,7 +493,14 @@ async function request<T>(
     const detail = await readDetail(response);
     return { ok: false, error: { status: response.status, message: describeSessionsHttpFailure(action, response.status, detail), detail } };
   }
-  const data = decode(await readJson(response));
+  const body = await readJsonBody(response);
+  if (!body.ok) {
+    return {
+      ok: false,
+      error: { status: response.status, message: describeSessionsReadFailure(action, body.kind, body.reason) },
+    };
+  }
+  const data = decode(body.payload);
   if (data === null) {
     return { ok: false, error: { status: response.status, message: describeSessionsDecodeFailure(action) } };
   }

@@ -1,4 +1,5 @@
 import { readErrorDetail } from "./httpErrorDetail";
+import { describeBodyFailure, readJsonBody } from "./readBody";
 import type {
   AgentMode,
   AnswerPayload,
@@ -297,12 +298,12 @@ export async function requestVoiceApproval(options: VoiceApprovalOptions): Promi
     return { ok: false, code: "network", message: "请求外呼授权失败：无法连接后端（" + message + "）" };
   }
   if (response.ok) {
-    let payload: unknown = null;
-    try {
-      payload = await response.json();
-    } catch {
-      payload = null;
+    const body = await readJsonBody(response);
+    // 读 body 失败 / 非 JSON 与「JSON 里没有 token」不是同一件事，别都报成"没有 token"。
+    if (!body.ok) {
+      return { ok: false, code: "http", message: describeBodyFailure("请求外呼授权失败：", body.kind, body.reason) };
     }
+    const payload: unknown = body.payload;
     const token = isRecord(payload) ? stringOrNull(payload.token) : null;
     if (!token) return { ok: false, code: "http", message: "请求外呼授权失败：响应里没有 token" };
     const expiresAt = isRecord(payload) ? intOrNull(payload.expires_at) : null;

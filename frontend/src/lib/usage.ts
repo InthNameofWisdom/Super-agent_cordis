@@ -6,6 +6,7 @@ import type {
   SessionStats,
   StatsContext,
 } from "../types";
+import { describeBodyFailure } from "./readBody";
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -209,6 +210,11 @@ export function describeUsageNetworkFailure(action: UsageAction, cause: unknown)
 
 export function describeUsageDecodeFailure(action: UsageAction): string {
   return `${ACTION_LABELS[action]}失败：响应形状不符合契约 §3.2`;
+}
+
+/** 读 body 失败 / 非 JSON：还没到形状校验，说成"形状不符合契约"会掩盖真实原因。 */
+export function describeUsageReadFailure(action: UsageAction, kind: "read" | "json", reason: string): string {
+  return describeBodyFailure(`${ACTION_LABELS[action]}失败：`, kind, reason);
 }
 
 export type RefreshReason = "turn-end" | "compaction-end";

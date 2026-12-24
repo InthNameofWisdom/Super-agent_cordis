@@ -4,6 +4,8 @@
  * 本文件只负责取数与解码，"选中哪个目录"是调用方的事。
  */
 
+import { describeBodyFailure, readJsonBody } from "./readBody";
+
 export interface FsEntry {
   name: string;
   path: string;
@@ -64,6 +66,11 @@ export function describeFsBrowseNetworkFailure(cause: unknown): string {
 
 export const FS_BROWSE_DECODE_FAILURE = "读取目录失败：响应形状不符合契约（需要 entries 数组）";
 
+/** 读 body 失败 / 非 JSON：和形状不符分开报（否则真实原因被"形状不符合契约"盖住）。 */
+export function describeFsBrowseReadFailure(kind: "read" | "json", reason: string): string {
+  return describeBodyFailure("读取目录失败：", kind, reason);
+}
+
 function baseOf(apiBase: string): string {
   let out = apiBase;
   while (out.endsWith("/")) out = out.slice(0, -1);
@@ -105,11 +112,14 @@ export async function fetchFsBrowse(
     return { ok: false, error: { status: response.status, message: describeFsBrowseHttpFailure(response.status, detail) } };
   }
   let payload: unknown;
-  try {
-    payload = (await response.json()) as unknown;
-  } catch {
-    return { ok: false, error: { status: response.status, message: FS_BROWSE_DECODE_FAILURE } };
+  const body = await readJsonBody(response);
+  if (!body.ok) {
+    return {
+      ok: false,
+      error: { status: response.status, message: describeFsBrowseReadFailure(body.kind, body.reason) },
+    };
   }
+  payload = body.payload;
   const data = decodeFsBrowse(payload);
   if (!data) return { ok: false, error: { status: response.status, message: FS_BROWSE_DECODE_FAILURE } };
   return { ok: true, data };

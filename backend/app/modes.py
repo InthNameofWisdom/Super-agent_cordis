@@ -32,8 +32,9 @@ WRITE = "write"
 FULL = "full"
 PERMISSIONS: tuple[str, ...] = (READ, WRITE, FULL)
 DEFAULT_PERMISSION = READ
-# 只有 write/full 权限才出现的 MCP 服务器：SDK 自带的 write/edit **不做 cwd 约束**（实测见契约 §3.9），
-# 所以"工作区内修改"必须走这个自带路径校验的服务器。
+# work/outbound 的三档权限**都**挂的 MCP 服务器（§0.21）：SDK 自带的 write/edit/read/ls/grep/find
+# 全都**不做 cwd 约束**（实测见契约 §3.9），所以"工作区内读写"只能走这个自带路径校验的服务器。
+# 档位差别在 `FS_ALLOW_WRITE`：read 档只给 4 个只读工具，write/full 才有 fs_write / fs_edit。
 FS_SERVER = "fs"
 # 只有 full 才出现的 MCP 服务器（shell_run）：白名单前缀自动放行，其余弹人工确认。
 # 为什么不用 SDK 自带的 bash：它不做 cwd 约束，而且本机 Git bash 起不来（见 §0.17 / §0.19）。
@@ -50,8 +51,11 @@ BASE_SERVERS: tuple[str, ...] = ("ask", "agents", "cordis", "search")
 # outbound 在 work 之上再挂语音外呼 server（P1 提供，未就绪时后端照常写配置，该 server 起不来不影响其余）。
 VOICE_SERVER = "voice"
 
-# 有工具的模式统一用只读集 + mcp：不开 bash（会执行 shell 命令）。
-WORK_TOOLS: tuple[str, ...] = ("read", "ls", "grep", "find", "mcp")
+# 有工具的模式**只有一个网关工具 mcp**（§0.21）：SDK 自带的 read/ls/grep/find 全部摘掉。
+# 为什么：SDK 对它们**不做任何 cwd 校验**（§0.17 实测 read 能读 C:\Windows\win.ini），
+# 而我们自己的 `fs` server 有路径规则与越界申请。留着它们等于留一条绕过 workspace 的路。
+# 读和写现在都走 `fs`（`fs_read`/`fs_ls`/`fs_grep`/`fs_find` + write/full 档的 `fs_write`/`fs_edit`）。
+WORK_TOOLS: tuple[str, ...] = ("mcp",)
 
 # chat 只留一条通道：ask。工具面因此是 ("mcp",) 而不是空——"能向你提问"是 chat 场景下
 # 唯一被保留的动作（契约 v1.8.2 表：chat = 只有 ask + 工具面只有 mcp）。
@@ -90,16 +94,43 @@ _CHANNELS = (
     "工具返回错误就如实说明失败原因，不许用记忆冒充检索结果。"
 )
 
+# 文件读写工具面（§0.21）：SDK 自带的 read/ls/grep/find **全部摘掉**，读也走 fs 服务器。
+# 三个理由都要写进提示词：①工具名与调用形状（模型只有 mcp 网关，不点名就猜不到）；
+# ②参数形状（offset/limit 是行，grep 要 glob，find 要 name_glob）；
+# ③读也受工作目录约束 —— 只有它知道这件事，它才不会绕路或说假话。
+_FS_TOOLS = (
+    "文件工具都在 mcp 下的 fs 服务器（**本会话没有 SDK 自带的 read/ls/grep/find**，那四个已被门控"
+    "摘掉），调用形状 {\"action\":\"call\",\"server\":\"fs\",\"name\":<tool>,\"arguments\":{...}}：\n"
+    '- tool "fs_read"，arguments {"path":"backend/app/modes.py","offset":1,"limit":200}：读文本文件，'
+    "offset/limit 按**行**切（offset 从 1 起，省略 offset 就是从头，省略 limit 就是读到尾）；"
+    "返回 {ok,path,content,lines,truncated}，lines 是文件总行数，truncated=true 表示只拿到其中一段。"
+    "单文件上限 1MB（超过报 fs_too_large，不截断），二进制报 fs_binary。\n"
+    '- tool "fs_ls"，arguments {"path":"backend"}：列一个目录的一层；path 省略 = 工作目录根；'
+    "返回 {ok,path,entries:[{name,is_dir,size}]}。子目录也在 entries 里，要进去就再 fs_ls 一次。\n"
+    '- tool "fs_grep"，arguments {"pattern":"fs_outside_root","path":"backend","glob":"*.py",'
+    '"max_results":200}：按正则逐行匹配，返回 {ok,matches:[{path,line,text}],truncated}（line 从 1 起）；'
+    "纯 Python 实现，默认最多 200 条、truncated=true 表示被截断；正则写错返回 fs_bad_args。\n"
+    '- tool "fs_find"，arguments {"name_glob":"*.py","path":"backend","max_results":200}：按**文件名**找，'
+    "返回 {ok,matches:[路径...],truncated}；name_glob 是 glob，pattern 则当正则用；深度有上限。\n"
+    "读和写是同一把尺子：这四个工具的 path（以及 grep/find 的扫描起点）解析后必须在工作目录之内，"
+    "越界会先弹给用户当场批准（答「允许」后本会话内记住这个路径）；用户拒绝、超时或没有确认通道时"
+    "返回 ok:false 与 error.code=fs_outside_root。**被拒之后不要换写法重试同一个路径，也不要说"
+    "「工作目录外的文件我读不到」**——想读外面就直接调工具让用户点头；不许改用任何别的工具绕过。"
+)
+
 _WORK_PROMPT = (
-    "本会话运行在 work 模式：可用工具是 read/ls/grep/find 加 mcp（mcp 下有 ask 反问、"
-    "agents 子智能体、cordis 插件桥、search 联网检索）。本模式没有语音能力；需要外呼请让用户"
-    "切到 outbound 模式并开新会话（模式在会话生命周期内固定）。\n\n" + _CHANNELS
+    "本会话运行在 work 模式：可用工具只有 mcp 网关（SDK 自带的 read/ls/grep/find 已被摘掉），"
+    "mcp 下有 fs 文件工具、ask 反问、agents 子智能体、cordis 插件桥、search 联网检索。"
+    "本模式没有语音能力；需要外呼请让用户切到 outbound 模式并开新会话（模式在会话生命周期内固定）。\n\n"
+    + _FS_TOOLS
+    + "\n\n"
+    + _CHANNELS
 )
 _OUTBOUND_PROMPT = (
-    "本会话运行在 outbound 模式：工具面与 work 相同（read/ls/grep/find + mcp），另挂 voice "
-    "外呼 server。打电话是**不可撤销**的动作：只有用户明确要求、并且前端已经带着后端签发的"
-    "授权令牌调用 voice 工具时才拨号；缺令牌、令牌过期、号码与令牌不一致，都不许拨号，"
-    "改为让用户在前端点\"拨\"重新授权。\n\n" + _CHANNELS
+    "本会话运行在 outbound 模式：工具面与 work 相同（只有 mcp 网关：fs 文件工具 + ask/agents/cordis/"
+    "search），另挂 voice 外呼 server。打电话是**不可撤销**的动作：只有用户明确要求、并且前端已经"
+    "带着后端签发的授权令牌调用 voice 工具时才拨号；缺令牌、令牌过期、号码与令牌不一致，都不许拨号，"
+    "改为让用户在前端点\"拨\"重新授权。\n\n" + _FS_TOOLS + "\n\n" + _CHANNELS
 )
 
 # 权限后缀（契约 v1.8.3）：mode 决定"有什么能力"，permission 决定"能不能落盘"。
@@ -118,12 +149,13 @@ _WRITE_PROMPT = (
     "用户拒绝、超时或没有确认通道时返回 ok:false 与 error.code=fs_outside_root，什么都没写。"
     "被拒（fs_outside_root）之后不要换写法重试同一个目标：如实告诉用户这个路径在工作目录之外、"
     "需要他批准（或把新会话的工作目录选在那里）。"
-    "注意 fs 只管**写入**：read/ls/grep/find 这些读工具不受工作目录约束，所以不要声称"
-    "「工作目录外的文件我读不到」。"
+    "读也用这把尺子：fs_read/fs_ls/fs_grep/fs_find 的越界路径同样会先弹给用户批准、被拒同样是 "
+    "fs_outside_root；本会话没有 SDK 自带的 read/ls/grep/find，所以没有绕过工作目录的旁路可走。"
 )
 _READ_PROMPT = (
-    "本会话的工作权限是 read（仅可查看）：**没有任何写入能力**（write/edit 类工具一个都没有挂载，"
-    "改了文件也看不到效果）。需要修改文件时告诉用户开一个新会话并选择 write 权限"
+    "本会话的工作权限是 read（仅可查看）：**没有任何写入能力**（fs 只挂了 fs_read/fs_ls/fs_grep/"
+    "fs_find 四个只读工具，写文件的工具一个都没挂载，改了也看不到效果）。"
+    "需要修改文件时告诉用户开一个新会话并选择 write 权限"
     "（权限和模式一样，在会话生命周期内固定）。不要声称自己已经写入或修改了文件。"
 )
 # 第三档 full（契约 v1.8.3 §3.9 的续档）：能执行命令，但**不是**"想跑什么跑什么"。
@@ -131,7 +163,7 @@ _READ_PROMPT = (
 # ②白名单自动放行、其余弹确认 —— 被拒的语义是"用户没批准"，所以**不许换写法重试**；
 # ③cwd 默认就是仓库根，根外一律 shell_cwd_outside（和 fs 的边界是同一句话）。
 _SHELL_PROMPT = (
-    "本会话的工作权限是 full（完全权限，可执行命令）：除 fs 的写入工具外，还挂了 shell 服务器，"
+    "本会话的工作权限是 full（完全权限，可执行命令）：除 fs 的读写工具外，还挂了 shell 服务器，"
     '调用形状 {"action":"call","server":"shell","name":"shell_run","arguments":{...}}：\n'
     '- tool "shell_run"，arguments {"command":"python scripts/hello_shell.py","timeout_ms":30000,'
     '"cwd":"."}：在本会话的工作目录内执行一条 shell 命令（Windows 上是 PowerShell，其它平台是 bash）；'
@@ -227,35 +259,46 @@ def normalize_permission(value: object = None) -> str:
 
 
 def with_permission(spec: ModeSpec, permission: object = None) -> ModeSpec:
-    """给一个基线 spec 叠加权限维度：write 追加 `fs` + 写入边界说明，full 再追加 `shell` +
-    执行闸门说明，read 原样返回。
+    """给一个基线 spec 叠加权限维度：三档都挂 `fs`（读也受管，§0.21），写工具只在 write/full 档
+    的 `tools/list` 里出现（`FS_ALLOW_WRITE`）；full 再追加 `shell` + 执行闸门说明。
+
+    叠加总是从**模式基线**（`SPECS[name]`）重算，不是在传入的 spec 上累加：所以
+    `with_permission(write_spec, "read")` 会得到干净的 read 档，`fs` 不会被叠两遍。
 
     chat + write / chat + full **都不产生 spec**，抛 `ModePermissionConflict`（端点 422）。
     门在这里而不是在提示词里：组合本身就不该存在，任何调用方（含直接渲染 `.mcp.json` 的人）
     都必须撞上同一道墙。full 是 write 的**超集**（fs 与 shell 两个 server 都在），不是替代。
+    chat + read 也不挂 fs：chat 的产品承诺是纯对话，连只读工具都不给。
     """
     perm = normalize_permission(permission)
-    if perm == spec.permission:
-        return spec
-    if perm == READ:
-        return ModeSpec(spec.name, spec.mcp_servers, spec.tools, spec.prompt_suffix + "\n\n" + _READ_PROMPT, READ)
-    if spec.name == CHAT:
+    if perm != READ and spec.name == CHAT:
         raise ModePermissionConflict(
             FULL_IN_CHAT_MESSAGE if perm == FULL else WRITE_IN_CHAT_MESSAGE
         )
+    base = SPECS[spec.name] if spec.name in SPECS else spec
+    if base.name == CHAT:
+        return ModeSpec(CHAT, base.mcp_servers, base.tools, base.prompt_suffix, READ)
+    if perm == READ:
+        return ModeSpec(
+            base.name,
+            base.mcp_servers + (FS_SERVER,),
+            base.tools,
+            base.prompt_suffix + "\n\n" + _READ_PROMPT,
+            READ,
+        )
     if perm == WRITE:
         return ModeSpec(
-            spec.name,
-            spec.mcp_servers + (FS_SERVER,),
-            spec.tools,
-            spec.prompt_suffix + "\n\n" + _WRITE_PROMPT,
+            base.name,
+            base.mcp_servers + (FS_SERVER,),
+            base.tools,
+            base.prompt_suffix + "\n\n" + _WRITE_PROMPT,
             WRITE,
         )
     return ModeSpec(
-        spec.name,
-        spec.mcp_servers + (FS_SERVER, SHELL_SERVER),
-        spec.tools,
-        spec.prompt_suffix + "\n\n" + _WRITE_PROMPT + "\n\n" + _SHELL_PROMPT,
+        base.name,
+        base.mcp_servers + (FS_SERVER, SHELL_SERVER),
+        base.tools,
+        base.prompt_suffix + "\n\n" + _WRITE_PROMPT + "\n\n" + _SHELL_PROMPT,
         FULL,
     )
 
