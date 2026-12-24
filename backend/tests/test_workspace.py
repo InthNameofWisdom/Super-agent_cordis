@@ -385,6 +385,9 @@ class FakeBackend:
 
 def install_backend(monkeypatch: pytest.MonkeyPatch, backend: FakeBackend) -> None:
     monkeypatch.setenv(fs_server.ASK_BACKEND_ENV, "http://127.0.0.1:9")
+    # §0.21：`fs_write`/`fs_edit` 只在 FS_ALLOW_WRITE 为真时可用（= permission write/full）。
+    # 这些用例测的是越界申请的路径规则，用的都是写工具，所以显式把写工具打开。
+    monkeypatch.setenv(fs_server.ALLOW_WRITE_ENV, "1")
     monkeypatch.setattr(urllib.request, "urlopen", backend.urlopen)
 
 
@@ -478,6 +481,7 @@ def test_fs_outside_without_a_confirmation_channel_is_refused_without_any_reques
     guard = guard_for(ws)
     target = ws.b / "nochannel.txt"
     monkeypatch.delenv(fs_server.ASK_BACKEND_ENV, raising=False)
+    monkeypatch.setenv(fs_server.ALLOW_WRITE_ENV, "1")  # 用的是写工具（FS_ALLOW_WRITE 见 §0.21）
 
     def boom(request, timeout=None):  # noqa: ANN001 - 不该被调到
         raise AssertionError("没有确认通道时不应该发任何 HTTP 请求")
@@ -768,9 +772,49 @@ def test_browse_is_not_limited_to_the_session_workspace(ws: Workspaces):
 
 
 def test_write_prompt_does_not_claim_reads_are_blocked():
+    """§0.21 反转了这条：读现在**也**受工作目录约束（走 fs_read/fs_ls/fs_grep/fs_find），
+    所以提示词里那句"读工具不受工作目录约束"的免责必须消失，换成"读也用这把尺子"。"""
     prompt = modes.spec_for("work", "write").prompt_suffix
-    assert "读工具不受工作目录约束" in prompt, "读类工具本版不受约束，提示词必须如实说明"
+    assert "读工具不受工作目录约束" not in prompt, "那句话现在是假话（读也受管）"
+    assert "读也用这把尺子" in prompt, "必须如实说明读同样受约束、同样会申请授权"
     assert "工作目录" in prompt, "边界现在是工作目录，不是写死的仓库根"
+
+
+def test_sdk_cwd_stays_at_the_mcp_config_dir_even_when_workspace_differs(ws: Workspaces, monkeypatch):
+    """SDK 在 Session.create(cwd) 时读 <cwd>/.mcp.json —— cwd 必须是配置所在目录。
+
+    曾经把 cwd 设成 workspace：那个目录里没有 .mcp.json，session.tools() 变成 []，
+    而读工具现在全走 fs（§0.21），于是自定义 workspace 的会话一个工具都没有。
+    """
+    import super_sdk
+
+    captured: dict[str, Any] = {}
+
+    class DummySession:
+        async def aclose(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    async def fake_create(**kwargs: Any) -> DummySession:
+        captured.update(kwargs)
+        return DummySession()
+
+    monkeypatch.setattr(super_sdk.Session, "create", fake_create)
+    settings = make_settings(
+        mode="real",
+        provider="local",
+        model="qwen3.8-27b",
+        api_key="k",
+        mcp_config_path=ws.base / mcp_config.MCP_FILENAME,
+    )
+    runtime = create_app(settings).state.runtime
+    run(runtime._spawn_session(("mcp",), "sys", persist=False, workspace=str(ws.a)))
+
+    assert Path(captured["cwd"]).resolve() == ws.base.resolve()
+    assert Path(captured["cwd"]).resolve() != ws.a.resolve()
+
 
 
 def test_full_prompt_says_the_command_itself_is_not_path_sandboxed():

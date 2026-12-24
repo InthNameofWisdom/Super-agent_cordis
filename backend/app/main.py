@@ -694,7 +694,11 @@ class Runtime:
         )
 
     async def _create_child_session(self) -> Any:
-        """One sub-agent: read-only tool set without any agent tool -> recursion is impossible.
+        """One sub-agent: the SDK's own read/ls/grep/find (no `mcp`) -> recursion is impossible.
+
+        ⚠️ 已知限制（docs/plan-subagents.md §0.21.3）：子智能体**不走 fs MCP**，所以它们用的是
+        SDK 内建的读工具，**不受 workspace 约束**。给子会话挂 `mcp` 会让 `agents` server 也可达，
+        "递归在构造上不可能" 立刻失效——这条换来的代价就是读不受限。
 
         Deliberately **not** persisted: a child is a throwaway worker whose result is folded into
         the parent turn, no UI can list or resume it, and writing every child into SESSION_DIR
@@ -728,10 +732,16 @@ class Runtime:
             return FakeSession(step_delay=settings.fake_step_delay, session_file=path)
         import super_sdk
 
+        # SDK 是在 `Session.create(cwd=…)` 时读 `<cwd>/.mcp.json` 快照（docs/sdk-notes §24）。
+        # 曾经把 cwd 设成会话的 workspace → 那个目录里没有 `.mcp.json` → **mcp 工具整个掉线**
+        # （实测 `session.tools() == []`，而读工具已全部走 fs，于是会话连一个工具都没有）。
+        # 所以：SDK 的 cwd 固定为 `.mcp.json` 所在目录；"工作目录"的语义由 fs/shell 的
+        # `FS_WRITE_ROOT` / `SHELL_ROOT`（按 workspace 渲染进 .mcp.json 的 env）承担。
+        config_dir = (
+            str(settings.mcp_config_path.parent) if settings.mcp_config_path else str(settings.cwd)
+        )
         kwargs: dict[str, Any] = {
-            # docs/plan-ui.md §7.5.2: the SDK session runs in the session's own working directory
-            # (settings.cwd stays the default for the transcript-reader and sub-agent children).
-            "cwd": workspace or settings.cwd,
+            "cwd": config_dir,
             "tools": list(tools),
             "no_context_files": True,
             "event_capacity": settings.event_capacity,
@@ -1101,8 +1111,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=422, detail=str(exc)) from None
         # docs/plan-ui.md §7.5.3: an 允许 answer to a question that carried a `grant` becomes a
         # record in THIS session's grant list -- one session, memory only, gone when it closes.
-        # The capability itself still comes from the permission tier: only write/full mount the fs
-        # server and only full mounts the shell one, so a read-tier session has nothing to unlock.
+        # 读与写都受同一把尺子（§0.21）：fs 服务器在 work/outbound 三档都挂，read 档只是没有写工具；
+        # shell 仍然只在 full 档挂。所以 read 档的 grants 只解锁读。
         granted = runtime.take_question_grant(payload.question_id)
         if granted and any(str(label).strip() == GRANT_ALLOW_LABEL for label in answer["labels"]):
             recorded = runtime.record_grant(session_id, granted)

@@ -87,9 +87,11 @@ def test_mode_table_matches_the_contract():
     # 契约 v1.8.2 §3.9 表：chat 只留 ask（HITL 不能断），工具面只有 mcp 网关。
     assert chat.mcp_servers == ("ask",), "chat keeps exactly one channel: ask"
     assert chat.tools == ("mcp",), "an mcp gateway needs at least one server to stay in the tool list"
-    assert work.mcp_servers == ("ask", "agents", "cordis", "search")
-    assert work.tools == ("read", "ls", "grep", "find", "mcp")
-    assert outbound.mcp_servers == work.mcp_servers + ("voice",)
+    # §0.21：work/outbound 的默认（read）档也挂 fs —— 读也受 workspace 约束，SDK 自带的
+    # read/ls/grep/find 已经被摘掉，所以文件工具面只剩 mcp 这一个网关工具。
+    assert work.mcp_servers == ("ask", "agents", "cordis", "search", "fs")
+    assert work.tools == ("mcp",), "read/ls/grep/find 摘掉了：文件读写都走 mcp -> fs"
+    assert outbound.mcp_servers == ("ask", "agents", "cordis", "search", "voice", "fs")
     assert outbound.tools == work.tools, "outbound only adds the voice server"
     assert modes.normalize(None) == "work" and modes.normalize("  ") == "work"
     for name in modes.MODES:
@@ -118,14 +120,21 @@ def test_render_filters_servers_per_mode_and_keeps_the_interpreter():
     assert list(mcp_config.render_mcp_config(mode="chat")["mcpServers"]) == ["ask"]
     work = mcp_config.render_mcp_config(mode="work")["mcpServers"]
     outbound = mcp_config.render_mcp_config(mode="outbound")["mcpServers"]
-    assert list(work) == ["ask", "agents", "cordis", "search"]
-    assert list(outbound) == ["ask", "agents", "cordis", "search", "voice"]
+    # §0.21：默认（read）档也挂 fs —— 读也受 workspace 约束。
+    assert list(work) == ["ask", "agents", "cordis", "search", "fs"]
+    assert list(outbound) == ["ask", "agents", "cordis", "search", "voice", "fs"]
     for server in outbound.values():
         assert server["command"] == sys.executable, "every server keeps the absolute interpreter"
 
 
 def test_render_without_mode_stays_backward_compatible():
-    assert set(mcp_config.render_mcp_config()["mcpServers"]) == {"ask", "agents", "cordis", "search"}
+    assert set(mcp_config.render_mcp_config()["mcpServers"]) == {
+        "ask",
+        "agents",
+        "cordis",
+        "search",
+        "fs",
+    }
 
 
 def test_voice_script_can_be_relocated_without_touching_code():
@@ -139,7 +148,7 @@ def test_write_renders_the_requested_mode(work_dir: Path):
     assert list(json.loads(target.read_text(encoding="utf-8"))["mcpServers"]) == ["ask"]
     assert mcp_config.write_mcp_config(target, mode="outbound") == target
     written = json.loads(target.read_text(encoding="utf-8"))["mcpServers"]
-    assert set(written) == {"ask", "agents", "cordis", "search", "voice"}
+    assert set(written) == {"ask", "agents", "cordis", "search", "voice", "fs"}
     assert not list(work_dir.glob(".mcp-config-*")), "atomic write leaves no temporary file"
 
 
@@ -180,7 +189,14 @@ def test_create_lock_keeps_config_and_create_atomic(work_dir: Path):
     assert sorted(entry.mode for entry in entries) == ["chat", "outbound"]
     by_mode = {entry.mode: entry for entry in entries}
     assert by_mode["chat"].mcp_servers == ("ask",)
-    assert by_mode["outbound"].mcp_servers == ("ask", "agents", "cordis", "search", "voice")
+    assert by_mode["outbound"].mcp_servers == (
+        "ask",
+        "agents",
+        "cordis",
+        "search",
+        "voice",
+        "fs",
+    )
     expected = {name: list(modes.spec_for(name).mcp_servers) for name in ("chat", "outbound")}
     for name, before, after in seen:
         assert before == expected[name], "Session.create must see its own mode's config"
@@ -245,8 +261,9 @@ def test_stream_accepts_the_three_modes_and_records_the_snapshot(work_dir: Path)
     )
     expected = {
         "chat": ["ask"],
-        "work": ["ask", "agents", "cordis", "search"],
-        "outbound": ["ask", "agents", "cordis", "search", "voice"],
+        # §0.21：默认（read）档也挂 fs —— 读也受 workspace 约束。
+        "work": ["ask", "agents", "cordis", "search", "fs"],
+        "outbound": ["ask", "agents", "cordis", "search", "voice", "fs"],
     }
 
     async def scenario():
@@ -280,7 +297,7 @@ def test_stream_omitted_mode_defaults_to_work(work_dir: Path):
             sid = parse_sse(response.text)[0]["data"]["session_id"]
             state = (await client.get(f"/agent/{sid}/state")).json()
             assert state["mode"] == "work"
-            assert state["mcp_servers"] == ["ask", "agents", "cordis", "search"]
+            assert state["mcp_servers"] == ["ask", "agents", "cordis", "search", "fs"]
         finally:
             await shutdown(app, client)
 
@@ -553,7 +570,12 @@ def test_read_is_the_default_and_mounts_no_write_capability():
     for name in modes.MODES:
         spec = modes.spec_for(name)
         assert spec.permission == "read"
-        assert modes.FS_SERVER not in spec.mcp_servers, f"{name} 的只读档不许出现 fs"
+        if name == modes.CHAT:
+            assert modes.FS_SERVER not in spec.mcp_servers, "chat 连只读 fs 都不挂（纯对话）"
+        else:
+            # §0.21：读也受 workspace 约束 -> read 档也挂 fs；它只是拿不到写工具
+            # （mcp_config 注入 FS_ALLOW_WRITE=0，见 test_fs_read.py）。
+            assert spec.mcp_servers[-1] == modes.FS_SERVER, f"{name} 的只读档要挂 fs（读也要管）"
         # 默认路径（不传 permission）与显式 read 完全一致。
         assert modes.spec_for(name, "read") == spec
 
@@ -608,16 +630,19 @@ def test_unknown_permission_is_rejected_loudly():
 
 
 def test_render_appends_fs_only_for_write_and_pins_the_root():
+    # §0.21：read 档**也**挂 fs（只读工具；写工具由 FS_ALLOW_WRITE=0 关掉）。
     read = mcp_config.render_mcp_config(mode="work", permission="read")["mcpServers"]
-    assert "fs" not in read
+    assert list(read)[-1] == "fs"
+    assert read["fs"]["env"][mcp_config.FS_ALLOW_WRITE_ENV] == "0", "read 档：只有 4 个只读工具"
     write = mcp_config.render_mcp_config(mode="work", permission="write")["mcpServers"]
     assert list(write)[-1] == "fs"
     assert write["fs"]["args"] == ["backend/mcp/fs_server.py"]
     assert write["fs"]["command"] == sys.executable
     assert write["fs"]["env"] == {
         "FS_WRITE_ROOT": str(mcp_config.repo_root()),
-        # docs/plan-ui.md §7.5.3：越界写要经 /internal/questions 申请，所以确认通道 URL 也在快照里。
+        # docs/plan-ui.md §7.5.3：越界访问要经 /internal/questions 申请，所以确认通道 URL 也在快照里。
         mcp_config.SHELL_ASK_ENV: "http://127.0.0.1:8000",
+        "FS_ALLOW_WRITE": "1",
     }
     assert "env" not in write["ask"], "只有 fs 需要注入根"
     assert mcp_config.render_mcp_config(mode="work", permission="write") == mcp_config.render_mcp_config(
@@ -626,7 +651,8 @@ def test_render_appends_fs_only_for_write_and_pins_the_root():
 
 
 def test_render_without_permission_stays_read_only():
-    assert "fs" not in mcp_config.render_mcp_config(mode="work")["mcpServers"]
+    rendered = mcp_config.render_mcp_config(mode="work")["mcpServers"]
+    assert rendered["fs"]["env"]["FS_ALLOW_WRITE"] == "0", "省略 permission = read = 不给写工具"
     assert mcp_config.server_names("outbound", "write")[-1] == "fs"
 
 
@@ -658,7 +684,12 @@ def test_stream_permission_write_mounts_fs_and_read_does_not(work_dir: Path):
             read_sid = parse_sse(read_raw.text)[0]["data"]["session_id"]
             read_state = (await client.get(f"/agent/{read_sid}/state")).json()
             assert read_state["permission"] == "read"
-            assert "fs" not in read_state["mcp_servers"]
+            # §0.21：read 档也挂 fs（只读工具），区别在 FS_ALLOW_WRITE=0。
+            assert read_state["mcp_servers"][-1] == "fs"
+            read_disk = json.loads(
+                (work_dir / mcp_config.MCP_FILENAME).read_text(encoding="utf-8")
+            )["mcpServers"]
+            assert read_disk["fs"]["env"]["FS_ALLOW_WRITE"] == "0", "read 档的写工具是关着的"
 
             write_raw = await client.post("/agent/stream", json={"prompt": "hi", "permission": "write"})
             assert write_raw.status_code == 200, write_raw.text
@@ -676,6 +707,7 @@ def test_stream_permission_write_mounts_fs_and_read_does_not(work_dir: Path):
                 (work_dir / mcp_config.MCP_FILENAME).read_text(encoding="utf-8")
             )["mcpServers"]
             assert list(on_disk) == write_state["mcp_servers"], "文件就是这台会话的快照"
+            assert on_disk["fs"]["env"]["FS_ALLOW_WRITE"] == "1"
         finally:
             await shutdown(app, client)
 
@@ -692,7 +724,10 @@ def test_stream_omitted_permission_defaults_to_read(work_dir: Path):
             sid = parse_sse(response.text)[0]["data"]["session_id"]
             state = (await client.get(f"/agent/{sid}/state")).json()
             assert state["permission"] == "read", "省略绝不等于 write"
-            assert "fs" not in state["mcp_servers"]
+            on_disk = json.loads(
+                (work_dir / mcp_config.MCP_FILENAME).read_text(encoding="utf-8")
+            )["mcpServers"]
+            assert on_disk["fs"]["env"]["FS_ALLOW_WRITE"] == "0", "省略 = read = 没有写工具"
         finally:
             await shutdown(app, client)
 
@@ -766,9 +801,13 @@ def test_switching_permission_on_a_live_session_is_409(work_dir: Path):
                 json={"prompt": "hi", "session_id": sid, "permission": "read"},
             )
             assert same.status_code == 200, "同一档位继续流式，不该被拦"
-            # 会话还是只读的：拒绝没有把它悄悄升级。
+            # 会话还是只读的：拒绝没有把它悄悄升级（§0.21 起 read 档也挂 fs，区别在 FS_ALLOW_WRITE）。
             state = (await client.get(f"/agent/{sid}/state")).json()
-            assert state["permission"] == "read" and "fs" not in state["mcp_servers"]
+            assert state["permission"] == "read"
+            on_disk = json.loads(
+                (work_dir / mcp_config.MCP_FILENAME).read_text(encoding="utf-8")
+            )["mcpServers"]
+            assert on_disk["fs"]["env"]["FS_ALLOW_WRITE"] == "0", "被拒的升级没有打开写工具"
         finally:
             await shutdown(app, client)
 
@@ -887,7 +926,8 @@ def test_render_full_pins_the_root_and_the_confirmation_channel(monkeypatch: pyt
     assert rendered["fs"]["env"] == {
         "FS_WRITE_ROOT": str(mcp_config.repo_root()),
         mcp_config.SHELL_ASK_ENV: "http://127.0.0.1:8000",
-    }, "fs 的根与 shell 同一个（工作目录），确认通道也一样"
+        "FS_ALLOW_WRITE": "1",
+    }, "fs 的根与 shell 同一个（工作目录），确认通道也一样；full 档写工具是开的"
     assert "shell" not in mcp_config.render_mcp_config(mode="work", permission="write")["mcpServers"]
     assert mcp_config.server_names("outbound", "full")[-1] == "shell"
 

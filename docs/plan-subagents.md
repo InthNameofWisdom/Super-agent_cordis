@@ -1119,3 +1119,182 @@ tool_calls: [{"id": "call_fake_1", "name": "read", "args": {"path": "docs/sse-co
    但磁盘上那份文件只反映最后写的那台）。与 §0.19 的 mode 情况同源，本轮只是把"会随 workspace 变"这一
    点补上。真要根治得让每个会话有自己的 `MCP_CONFIG_PATH`/cwd 副本（sdk-notes §24 的形状限制）。
 
+---
+
+## 0.21 读也管起来：SDK 的 read/ls/grep/find 摘掉，读写都走 `fs`（关掉 §0.20.1）
+
+§0.20.1 留下的最大一条已知限制就是"**SDK 自带的 read/ls/grep/find 不受 workspace 约束**"。用户一句
+「**1 也管起来**」把这条关掉：现在**读**和**写**是同一把尺子，同一个 `fs` 服务器、同一套越界申请流程。
+
+### 0.21.1 `backend/mcp/fs_server.py`：4 个只读工具 + `FS_ALLOW_WRITE`
+
+| 工具 | 参数 | 返回 |
+|---|---|---|
+| `fs_read` | `{path, offset?:int, limit?:int}`（offset/limit 按**行**，offset 从 1 起） | `{ok, path, content, lines, offset, returned, truncated}` —— `lines` 是**文件总行数**，`truncated` = 这次只拿到其中一段 |
+| `fs_ls` | `{path?}`（省略 = 工作目录根） | `{ok, path, entries:[{name,is_dir,size?}], truncated}` —— **子目录也在 entries 里**，模型才知道能进哪 |
+| `fs_grep` | `{pattern, path?, glob?, max_results?}` | `{ok, path, matches:[{path,line,text}], truncated, files_searched, skipped}` |
+| `fs_find` | `{name_glob\|pattern, path?, max_results?}` | `{ok, path, matches:[路径...], truncated, files_searched, skipped}` |
+
+* **纯 Python 实现**，不依赖系统 grep（Windows 上也没有可依赖的那个 grep）。正则在 `re.compile`
+  里崩了就 `fs_bad_args`（写清是哪一段不合法），不猜、不退化成正文字面量。
+* **上限一律"明确报错"而不是静默截断**：单文件 1MB → `fs_too_large`（读半截的文本会让模型以为
+  文件就这么大）；含 NUL 字节 / 非 UTF-8 → `fs_binary`。目录条目上限 500、grep/find 默认 200 条
+  （`max_results` 可调到 1000）、遍历深度 8 层、访问文件数 20000 —— 到顶时 `truncated=true`。
+* grep/find 的遍历**不跟符号链接目录走**（`os.walk(followlinks=False)`），并对每个候选文件
+  `resolve()` 后再判一次：**解析后落在根外的文件直接跳过并计入 `skipped`**（读它等于读根外，
+  这种"顺手越界"不弹问题、也不算匹配）。与 `fs_read` 的软链判定同源。
+* **`FS_ALLOW_WRITE`**（`mcp_config` 注入）：为真时 `tools/list` 才含 `fs_write`/`fs_edit`；**缺失 = 关**
+  （fail closed）。而且**不只**清单：`call_tool` 也拦（关闭时 `fs_write`/`fs_edit` 直接 `fs_bad_args`，
+  "模型猜一个工具名就能绕过 read 档"这条路被堵死）。同一个 `fs` server 因此能服务 read/write/full 三档。
+* **越界规则与写完全一致**（复用同一个 `resolve_target`，只多两个开关：`default_root=True` 让省略的
+  `path` = 工作目录根、`allow_root=True` 允许目标就是根本身）：`GET /internal/grants` 命中 → 放行；
+  否则 `POST /internal/questions`（`header="访问工作目录外的路径？"`，`question` 写明**读操作 + 目标
+  路径**，`options=[允许,拒绝]`，`allow_custom=false`，`grant:{kind:"outside_path",path}`）；答「允许」
+  → 本会话记住并执行；拒绝 / 超时 / 没有 `MCP_ASK_BACKEND_URL` → `fs_outside_root`（message 写
+  「未获授权」）。**`fs_write`/`fs_edit` 的行为一个字没改。**
+* 新增两个错误码：`fs_binary`（不是文本）、`fs_not_a_directory`（把文件当目录列）。
+
+### 0.21.2 工具面切换：`read,ls,grep,find,mcp` → 只有 `mcp`
+
+* `modes.WORK_TOOLS = ("mcp",)`（work 与 outbound 共用）：**SDK 自带的四个读工具全部摘掉**。留着它们
+  等于留一条绕过 workspace 的路 —— 门控在工具面，不在提示词。
+* `mcp_config`：`fs` 现在在 work/outbound 的**三档 permission 下都挂**（原来只有 write/full）；
+  `FS_ALLOW_WRITE` = `"1"` 仅当 permission ∈ {write, full}，read 档写死 `"0"`（写死而不是省略：
+  "这台会话能不能写"要在 `.mcp.json` 快照里可查，也不受后端环境里恰好有个同名变量影响）。
+  `FS_WRITE_ROOT` 仍 = 本会话 workspace；`MCP_ASK_BACKEND_URL` 照旧。
+* `modes.with_permission` 改成**从模式基线重算**（不再在传入的 spec 上累加）：read 档 = 基线 + `fs` +
+  `_READ_PROMPT`；write = 基线 + `fs` + `_WRITE_PROMPT`；full 再 + `shell`。`chat` 三档都不挂 `fs`
+  （chat + write/full 依旧 422，chat + read 只有 `ask`）。
+* 提示词：新增 `_FS_TOOLS`（四个工具名 + 参数形状 + 调用形状），`_WORK_PROMPT` / `_OUTBOUND_PROMPT`
+  引用它；`_WRITE_PROMPT` 里那句「fs 只管写入：read/ls/grep/find 这些读工具不受工作目录约束」**删掉**
+  （它现在是假话），换成「读也用这把尺子：越界同样先弹给用户、被拒同样 `fs_outside_root`；没有 SDK 的
+  read/ls/grep/find，所以没有旁路」。`_CHAT_PROMPT` 一个字没动（`chat` 仍然只有 `ask`）。
+* `backend/.env.example` 的 `AGENT_TOOLS=` 加了注释：这一行只服务"读历史 transcript 的临时会话"，
+  **真正的工具面门控在 `modes.py`**，别把 `.env` 当唯一真源。
+
+### 0.21.3 子智能体：走 (b) —— 不动，如实写进已知限制
+
+`backend/app/agents.py` 与 `main._create_child_session()` **一行没改**，子会话的工具面仍是
+`settings.subagent_tools = ("read","ls","grep","find")`。为什么不去挂 `mcp`：
+
+1. **会打破"subagents never get mcp"这条设计不变量**：`mcp` 网关能到 `agents` server，子智能体
+   一旦拿到 `mcp` 就能再派子智能体 —— "递归在构造上不可能"这句话立刻失效（现在是靠"子会话没有
+   agent 工具"保证的）。
+2. 子会话用的是**跟父会话同一份 `<cwd>/.mcp.json` 快照**，里面是父会话的 `FS_WRITE_ROOT` 与
+   `MCP_ASK_BACKEND_URL`；继承这套权限等于把父会话的授权面复制出去，而不是给子会话一份自己的。
+3. 代价可控：子智能体**只读**、无写工具、无 agent 工具，结果由父智能体转述。
+
+所以本轮把它写成**已知限制**（§0.21.6），要做就单独一项：给子会话一个只含 `fs` 的
+`MCP_CONFIG_PATH` 副本 + 从工具面里剔掉 `agents`。
+
+### 0.21.4 测试
+
+* 新文件 `backend/tests/test_fs_read.py`（**37** 条）：四个只读工具的正向（读文件 / 按行切片 /
+  子目录列出 / grep 匹配与 `max_results` 截断与非法正则 / find glob 与正则）、越界矩阵（四个工具
+  各自 × 已授权放行 / 弹问题后允许执行 / 拒绝 `fs_outside_root` / 无 `MCP_ASK_BACKEND_URL` 且
+  **一个 HTTP 都不发**）、根内读不查 grants、根内 junction 指向根外仍要申请、`FS_ALLOW_WRITE`
+  缺失与 `0/false/no/off` 只有 4 个工具 / 为 `1` 有 6 个 + schema 形状、关闭时**硬 call** `fs_write`
+  也调不动，以及 `modes`/`mcp_config`/提示词面（三档都挂 `fs`、`tools == ("mcp",)`、chat 不挂 `fs`）。
+* 全量：`cd backend && NO_PROXY=10.138.50.151,127.0.0.1,localhost python -m pytest`
+  → **715 passed**（基线 678 + 新增 37）。旧断言按新契约改写，逐条见 §0.21.6。
+
+### 0.21.5 证据
+
+* `python scripts/verify_fs_read.py`（真 `fs_server.py` 子进程 + 真 MCP stdio 帧 + 假后端
+  `/internal/grants` `/internal/questions`）→ **全部 PASS，退出码 0**：根内 4 个工具直接成功且
+  **一个问题都不弹**；根外 `fs_read` 弹问题 → 答「拒绝」→ `fs_outside_root`（未获授权，且返回体里
+  没有 `content`）；答「允许」→ 真读到内容且后端记下授权、**第二次读同一目标直接放行**；根外目录
+  当 grep 起点走同一条；`FS_ALLOW_WRITE=0` 时 `tools/list` 只有 4 个、硬 call `fs_write` 被拒且
+  一个字节都没写；`FS_ALLOW_WRITE=1` 时清单变 6 个。真实 question 帧原文（读操作版，与写的唯一
+  差别是第一句）：
+
+  ```json
+  {"header": "访问工作目录外的路径？",
+   "question": "读取工作目录之外的路径：C:\\…\\outside\\secret.txt（本会话的工作目录是 C:\\…\\root）。请求来自工具参数 path='…'。允许后本会话内记住这个路径。",
+   "options": [{"label": "允许"}, {"label": "拒绝"}],
+   "multi_select": false, "allow_custom": false,
+   "grant": {"kind": "outside_path", "path": "C:\\…\\outside\\secret.txt"}}
+  ```
+
+* **真模型 + 真后端**（`AGENT_MODE=real` / `provider=local` / `qwen3.8-27b`，独立 `SESSION_DIR`、
+  随机端口、`MCP_ASK_BACKEND_URL` = 该后端的 loopback 地址、
+  `NO_PROXY=10.138.50.151,127.0.0.1,localhost`），`permission=read`、workspace 省略 = 仓库根。
+  **工具帧原文**（第 1 轮：让它读工作目录**外**的 `C:\…\Desktop\demo\HELP.md`）：
+
+  ```json
+  {"event":"tool_start","data":{"id":"chatcmpl-tool-a34b2650f5b6f662","name":"mcp",
+   "args":{"action":"call","server":"fs","name":"fs_read",
+           "arguments":{"path":"C:/Users/…/Desktop/demo/HELP.md"}}}}
+  {"event":"question","data":{"question_id":"q-5f53dd","header":"访问工作目录外的路径？",
+   "question":"读取工作目录之外的路径：C:\\…\\Desktop\\demo\\HELP.md（本会话的工作目录是 C:\\…\\super agent）。…",
+   "options":[{"label":"允许","description":null},{"label":"拒绝","description":null}],
+   "multi_select":false,"allow_custom":false}}
+  ```
+
+  `POST /agent/{sid}/answer` 答「拒绝」→ `200 {"ok":true,…,"labels":["拒绝"]}` → `tool_end`：
+
+  ```json
+  {"event":"tool_end","data":{"id":"chatcmpl-tool-a34b2650f5b6f662","name":"mcp","is_error":true,
+   "preview":"{\"ok\": false, \"error\": {\"code\": \"fs_outside_root\", \"message\": \"未获授权：… 在工作目录 C:\\\\…\\\\super agent 之外，而用户没有批准这次越界访问（拒绝、超时或没有确认通道）。…\"}}"}}
+  ```
+
+  第 2 轮（同一会话）读**工作目录内**的文件 → `tool_end` `is_error:false`、
+  `{"ok": true, "path": "docs/…txt", "content": "…", "lines": 1, …}`；第 3 轮再读根外那个文件、
+  这次答「允许」→ `200`，`tool_end` 拿到真实内容（`lines: 27, returned: 5, truncated: true`）。
+  会话 `/state`：`{"permission":"read","workspace":"C:\\…\\super agent","tools":["mcp"],
+  "mcp_servers":["ask","agents","cordis","search","fs"]}`；`.mcp.json` 的
+  `fs.env = {"FS_WRITE_ROOT":"C:\\…\\super agent","MCP_ASK_BACKEND_URL":"http://127.0.0.1:<port>",
+  "FS_ALLOW_WRITE":"0"}` —— read 档连写工具都看不到。
+
+### 0.21.6 本轮改动的文件 / 按新契约改掉的旧断言 / 已知限制
+
+新增：`backend/tests/test_fs_read.py`、`scripts/verify_fs_read.py`、本节。
+改动：`backend/mcp/fs_server.py`、`backend/app/{modes.py,mcp_config.py}`、`backend/.env.example`、
+`backend/tests/{test_modes,test_mcp_config,test_fs_guard,test_workspace}.py`。
+**未触碰**：`frontend/**`、`docs/sse-contract.md`、`references`、`README.md`、`CURRENT_MEMORY.md`、
+`backend/.env`、`backend/plugins/**`、`backend/app/tools/**`、`backend/cordis/**`
+（`backend/app/agents.py` 也一行没改，见 §0.21.3）。
+
+**改掉的旧断言（逐条）**：
+
+| 文件 | 旧断言 | 新断言 |
+|---|---|---|
+| `test_modes.py` | `work.tools == ("read","ls","grep","find","mcp")` | `("mcp",)` |
+| `test_modes.py` | `outbound.mcp_servers == work.mcp_servers + ("voice",)` | `("ask","agents","cordis","search","voice","fs")` |
+| `test_modes.py` | 循环里 `assert FS_SERVER not in spec.mcp_servers` | work/outbound 的 read 档**要**挂 `fs`；chat 不挂 |
+| `test_modes.py` | `render(mode="work")` 是 4 个 server（`test_render_filters_servers_per_mode…`、`test_render_without_mode_stays_backward_compatible`） | 5 个（多 `fs`） |
+| `test_modes.py` | `test_write_renders_the_requested_mode`：outbound 5 个 server | 6 个（多 `fs`） |
+| `test_modes.py` | `test_stream_accepts_the_three_modes…` 的 `expected` 表 | work/outbound 各多一个 `fs` |
+| `test_modes.py` | `test_stream_omitted_mode_defaults_to_work` 的 `mcp_servers` | 多一个 `fs` |
+| `test_modes.py` | `test_create_lock_keeps_config_and_create_atomic`：outbound 的 `mcp_servers` | 多一个 `fs` |
+| `test_modes.py` | `test_render_appends_fs_only_for_write_and_pins_the_root`：`assert "fs" not in read` + `fs.env` 两项 | read 也挂 `fs`（`FS_ALLOW_WRITE=0`）；write 的 `fs.env` 三项（多 `FS_ALLOW_WRITE=1`） |
+| `test_modes.py` | `test_render_without_permission_stays_read_only`：`assert "fs" not in …` | `fs.env.FS_ALLOW_WRITE == "0"` |
+| `test_modes.py` | `test_stream_permission_write_mounts_fs_and_read_does_not`：read 档 `"fs" not in …` | read 档有 `fs` 且 `FS_ALLOW_WRITE=0`；write 档 `=1` |
+| `test_modes.py` | `test_stream_omitted_permission_defaults_to_read`：`"fs" not in …` | `FS_ALLOW_WRITE == "0"` |
+| `test_modes.py` | `test_switching_permission_on_a_live_session_is_409`：`"fs" not in state` | 磁盘 `.mcp.json` 的 `FS_ALLOW_WRITE` 仍是 `0` |
+| `test_modes.py` | `test_render_full_pins_the_root_and_the_confirmation_channel`：`fs.env` 两项 | 三项（多 `FS_ALLOW_WRITE=1`） |
+| `test_mcp_config.py` | `EXPECTED_TIMEOUTS` / `EXPECTED_ARGS` 里没有 `fs` | 补上 `fs`（600_000 / `backend/mcp/fs_server.py`） |
+| `test_mcp_config.py` | `render(mode="work")` / `render(mode="outbound")` 的 server 清单 | 各多一个 `fs` |
+| `test_fs_guard.py` | `tools/list == {"fs_write","fs_edit"}`（两处，含 stdio 往返那条） | autouse fixture 置 `FS_ALLOW_WRITE=1` 后为 6 个工具 |
+| `test_workspace.py` | `install_backend` 与"无确认通道"那条没开写工具 | 显式 `FS_ALLOW_WRITE=1`（这些用例调的是 `fs_write`/`fs_edit`） |
+| `test_workspace.py` | `test_write_prompt_does_not_claim_reads_are_blocked`：`assert "读工具不受工作目录约束" in prompt` | `assert … not in prompt` + `assert "读也用这把尺子" in prompt` |
+
+**已知限制（本轮发现 / 仍未修，报给委托方）**：
+
+1. **子智能体仍用 SDK 内建 `read/ls/grep/find`，不受 workspace 约束**（§0.21.3 的取舍）。它们的
+   cwd 还是仓库根（与 §0.20.7 第 2 条同一条），所以主会话被管住、子会话仍能读任意路径。
+2. **⚠️ workspace ≠ 仓库根时 `mcp` 工具整个掉线（§0.20 的真实窟窿，本轮真机新发现）**：SDK 在
+   `Session.create(cwd=workspace)` 时读的是 **`<cwd>/.mcp.json`**，而后端只把快照写在
+   `MCP_CONFIG_PATH`（默认**仓库根**）。实测（真模型、真 SDK）：
+   `cwd=仓库根 → session.tools() == ['mcp']`；`cwd=<自定义 workspace> → session.tools() == []`。
+   即**任何带自定义 workspace 的会话，fs/ask/agents/cordis/search 全都不在场**。§0.20 之前只是
+   "少了 mcp 但 read/ls/grep/find 还在"，现在读工具都走 fs，**这类会话会一个工具都没有**（现象是
+   模型只回文本、不调工具）。修法要么每会话写 `<workspace>/.mcp.json`（往用户目录写文件，需拍板），
+   要么每会话一个 cwd 副本；不在本轮边界内。
+3. **`backend/app/main.py` 两处注释已过期**（不在本轮可改范围）：`/agent/{sid}/answer` 上那句
+   "only write/full mount the fs server … a read-tier session has nothing to unlock"，以及
+   `_create_child_session` 的 docstring 里"子智能体的只读工具集是 SDK 的四个"。逻辑没坏，只是话不对。
+4. **`fs_grep` 对"根内符号链接文件指向根外"是静默跳过**（计入 `skipped`）而不弹问题：一次遍历可能
+   几百个，逐个问人不可用。`fs_read` 直接点名那个路径时仍会走申请。
+
+

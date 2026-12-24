@@ -33,12 +33,20 @@ def work_dir():
     finally:
         shutil.rmtree(root, ignore_errors=True)
 
-EXPECTED_TIMEOUTS = {"ask": 960_000, "agents": 360_000, "cordis": 60_000, "search": 60_000}
+# §0.21：`fs` 现在 work/outbound 的**三档权限都挂**（读也受管），所以它属于默认 work+read 的清单。
+EXPECTED_TIMEOUTS = {
+    "ask": 960_000,
+    "agents": 360_000,
+    "cordis": 60_000,
+    "search": 60_000,
+    "fs": 600_000,
+}
 EXPECTED_ARGS = {
     "ask": ["backend/mcp/ask_server.py"],
     "agents": ["backend/mcp/agents_server.py"],
     "cordis": ["backend/mcp/cordis_server.py"],
     "search": ["backend/mcp/search_server.py"],
+    "fs": ["backend/mcp/fs_server.py"],
 }
 
 
@@ -82,6 +90,7 @@ def test_render_filters_by_mode_and_voice_script_is_env_overridable(monkeypatch,
         "agents",
         "cordis",
         "search",
+        "fs",
     ]
     assert list(mcp_config.render_mcp_config(mode="outbound")["mcpServers"]) == [
         "ask",
@@ -89,6 +98,7 @@ def test_render_filters_by_mode_and_voice_script_is_env_overridable(monkeypatch,
         "cordis",
         "search",
         "voice",
+        "fs",
     ]
     monkeypatch.setenv(mcp_config.VOICE_SCRIPT_ENV, "backend/mcp/ask_server.py")
     outbound = mcp_config.render_mcp_config(mode="outbound")["mcpServers"]["voice"]

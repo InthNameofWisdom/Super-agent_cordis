@@ -400,13 +400,30 @@ body `{"older_than_days": 30}`（可省略，默认取 `SESSION_RETENTION_DAYS`�
 
 | permission | 额外挂载 | 说明 |
 |---|---|---|
-| `read`（仅可查看） | 无 | 现有工具面 `read,ls,grep,find,mcp`；**不提供任何写能力** |
-| `write`（工作区内修改） | MCP 服务器 `fs`（工具 `fs_write` / `fs_edit`） | 写入/编辑**只允许仓库根之内**：绝对路径出界、`..`、符号链接逃逸一律拒绝 |
-| `full`（完全权限，v1.8.5） | 上面 `fs` **再加** MCP 服务器 `shell`（工具 `shell_run`） | 可执行命令。Windows → PowerShell，POSIX → bash；`cwd` 默认仓库根且必须落在仓库根内；**白名单前缀自动放行，其余每条都要人确认** |
+| `read`（仅可查看，v1.8.7） | MCP 服务器 `fs`（**只有 4 个只读工具**：`fs_read` / `fs_ls` / `fs_grep` / `fs_find`；`FS_ALLOW_WRITE=0`） | 工具面只有 `mcp`；**不提供任何写能力**。读也受 workspace 约束（越界同样申请） |
+| `write`（工作区内修改） | 上面 `fs` + 写工具 `fs_write` / `fs_edit`（`FS_ALLOW_WRITE=1`） | 写/读/列/搜**只允许 workspace（工作目录）之内**：绝对路径出界、`..`、符号链接逃逸一律拒绝 |
+| `full`（完全权限，v1.8.5） | 上面 `fs` **再加** MCP 服务器 `shell`（工具 `shell_run`） | 可执行命令。Windows → PowerShell，POSIX → bash；`cwd` 默认 workspace 且必须落在其内；**白名单前缀自动放行，其余每条都要人确认** |
 
 **`chat` + `write`/`full` → 422**（`chat mode does not support write|full permission; use mode=work`）。
 
-**为什么不用 SDK 自带的 `write`/`edit`/`bash`**：实测（2026-12）SDK 对 `write/edit/read` **完全不做 cwd 约束**——把文件写到 `%TEMP%`、改 `%TEMP%` 下的文件、读 `C:\Windows\win.ini` 全部成功且零报错；SDK 的 `bash` 走 Git bash，而本机沙箱里 Git bash 起不来（`couldn't create signal pipe, Win32 error 5`）。所以写与执行都必须由我们自己的 `fs` / `shell` 服务器实现，**不允许**把 SDK 的 `write` / `edit` / `bash` 暴露给模型。
+**为什么不用 SDK 自带的 `read`/`ls`/`grep`/`find`/`write`/`edit`/`bash`**：实测（2026-12）SDK 对 `write/edit/read` **完全不做 cwd 约束**——把文件写到 `%TEMP%`、改 `%TEMP%` 下的文件、读 `C:\Windows\win.ini` 全部成功且零报错；SDK 的 `bash` 走 Git bash，而本机沙箱里 Git bash 起不来（`couldn't create signal pipe, Win32 error 5`）。所以**读、写、执行全部**由我们自己的 `fs` / `shell` 服务器实现，SDK 的内建文件/命令工具一律不进工具面（v1.8.7 起）。
+
+#### `fs` 服务器的只读工具（v1.8.7）
+
+| 工具 | 参数 | 返回 |
+|---|---|---|
+| `fs_read` | `{path, offset?: int(行), limit?: int(行)}` | `{ok, path, content, lines, truncated}`；>1MB → `fs_too_large`（不截断）；二进制/非 UTF-8 → `fs_binary` |
+| `fs_ls` | `{path?}` | `{ok, path, entries:[{name, is_dir, size?}]}`（≤500 条）；非目录 → `fs_not_a_directory` |
+| `fs_grep` | `{pattern, path?, glob?, max_results?}` | `{ok, matches:[{path,line,text}], truncated}`；默认 200 条（上限 1000）；非法正则 → `fs_bad_args` |
+| `fs_find` | `{name_glob, path?, max_results?}` | `{ok, matches:[...], truncated}`；深度上限 8、访问 ≤20000 文件 |
+
+- **越界规则与写完全一致**（同一 `resolve_target` + 同一 grant 流程）：根内直接成功、不弹问题；根外先查 `GET /internal/grants`，未命中 → `POST /internal/questions`（`grant` 字段同写），「允许」→ 执行并记本会话，「拒绝」/超时/无通道 → `fs_outside_root`；
+- `FS_ALLOW_WRITE`（由 `mcp_config` 按 permission 注入）缺失/`0` 时 `tools/list` 只有这 4 个，且**硬调 `fs_write`/`fs_edit` 也会被拒**（双保险，不只靠清单）。
+
+#### SDK `cwd` 与 workspace 的关系（v1.8.7 修）
+
+SDK 在 `Session.create(cwd=…)` 时读 `<cwd>/.mcp.json` 快照（sdk-notes §24）。**所以 SDK 的 `cwd` 固定为 `.mcp.json` 所在目录（仓库根 / `MCP_CONFIG_PATH` 的父目录），不是会话的 workspace**。
+曾经把 `cwd` 设成 workspace 时：那个目录里没有 `.mcp.json` → `session.tools() == []` → **整个会话一个工具都没有**（读工具现在全走 `fs`）。"工作目录"的语义由 `fs` 的 `FS_WRITE_ROOT` / `shell` 的 `SHELL_ROOT`（按 workspace 渲染）承担。
 
 #### `shell` 服务器（v1.8.5）
 
@@ -450,9 +467,12 @@ body `{"older_than_days": 30}`（可省略，默认取 `SESSION_RETENTION_DAYS`�
 - **只列目录**（不列文件内容）；空 `path` → Windows 盘符列表 / POSIX `/`；相对路径 422；不存在或是文件 404；列不动 403；**不受 workspace 限制**（它是"选目录"用的，必须能到处看）。
 - ⚠️ 该端点没有额外鉴权（依赖本机回环）；把后端暴露到非回环之前必须先收口。
 
-> ⚠️ **已知限制（v1.8.6）**：**SDK 自带的 `read / ls / grep / find` 不受 workspace 约束**——它们能读任意路径，不弹确认也不失败。本节"目录外要申请"只覆盖我们自己的 `fs_write` / `fs_edit` / `shell_run`；提示词里也不许声称「工作目录外读不到」。要真管住读，得另开一项（自建 `fs_read/fs_ls/fs_grep/fs_find` 替换 SDK 内建）。
->
-> 其它已知窟窿：子智能体会话 cwd 仍是仓库根；`/messages` 读历史 transcript 的 `_spawn_session` 仍用 `settings.cwd`；`.mcp.json` 是"最后一台会话赢了"的共享快照（`Session.create` 的快照仍由 create 锁保护，不会挂错 server）。
+> ⚠️ **已知限制（v1.8.7 更新）**：
+> - **读也已经管起来了**：SDK 自带 `read / ls / grep / find` 已从工具面摘掉（`WORK_TOOLS = ("mcp",)`），模型改用 `fs_read / fs_ls / fs_grep / fs_find`，与写同一把尺子（workspace + grant 申请）。
+> - **仍未受约束的只有子智能体**：`backend/app/agents.py` 的子会话用 SDK 内建 `read/ls/grep/find`（不给它们 `mcp`——否则 `agents` server 可达，"递归构造上不可能"失效）。所以子智能体读得到 workspace 之外的文件。
+> - `/messages` 读历史 transcript 的 `_spawn_session` 仍用 `settings.cwd`（不改历史行为）。
+> - `.mcp.json` 是"最后一台会话赢了"的共享快照（`Session.create` 的快照仍由 create 锁保护，不会挂错 server）。
+> - 真实 SDK 的 `cwd` 必须指向 `.mcp.json` 所在目录（见上一节"SDK `cwd` 与 workspace 的关系"）——否则会话一个工具都没有。
 
 ### 外呼授权令牌（HMAC，无共享状态）
 

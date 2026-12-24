@@ -74,6 +74,14 @@ def guard() -> Guard:
         shutil.rmtree(base, ignore_errors=True)
 
 
+@pytest.fixture(autouse=True)
+def _write_tools_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """本文件测的是**写工具本身**的路径规则，所以把写工具打开（§0.21 起 `fs_write`/`fs_edit`
+    只在 `FS_ALLOW_WRITE` 为真时可用，真实部署由 mcp_config 按 permission 注入）。
+    read 档只有 4 个只读工具那一条在 `test_fs_read.py`。"""
+    monkeypatch.setenv(fs_server.ALLOW_WRITE_ENV, "1")
+
+
 def _make_dir_link(link: Path, target: Path) -> bool:
     """造一个目录软链：先试 os.symlink，Windows 上退回 junction（junction 不需要管理员）。"""
     try:
@@ -374,7 +382,8 @@ def test_edit_no_match_message_says_newlines_were_normalized(guard: Guard):
 def test_tools_list_exposes_both_tools_with_schemas():
     reply = fs_server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
     tools = {tool["name"]: tool for tool in reply["result"]["tools"]}
-    assert set(tools) == {"fs_write", "fs_edit"}
+    # FS_ALLOW_WRITE=1（autouse）→ 4 个只读 + 2 个写工具；只读那 4 个的形状在 test_fs_read.py 测。
+    assert set(tools) == {"fs_read", "fs_ls", "fs_grep", "fs_find", "fs_write", "fs_edit"}
     assert tools["fs_write"]["inputSchema"]["required"] == ["path", "content"]
     assert tools["fs_edit"]["inputSchema"]["required"] == ["path", "edits"]
     for tool in tools.values():
@@ -460,14 +469,21 @@ def test_stdio_roundtrip(guard: Guard):
         capture_output=True,
         text=True,
         encoding="utf-8",
-        env={**os.environ, "FS_WRITE_ROOT": str(guard.root)},
+        env={**os.environ, "FS_WRITE_ROOT": str(guard.root), "FS_ALLOW_WRITE": "1"},
         timeout=120,
     )
     assert done.returncode == 0, done.stderr[-2000:]
     replies = [json.loads(line) for line in done.stdout.splitlines() if line.strip()]
     by_id = {reply["id"]: reply for reply in replies}
     assert by_id[1]["result"]["serverInfo"]["name"] == "fs"
-    assert {tool["name"] for tool in by_id[2]["result"]["tools"]} == {"fs_write", "fs_edit"}
+    assert {tool["name"] for tool in by_id[2]["result"]["tools"]} == {
+        "fs_read",
+        "fs_ls",
+        "fs_grep",
+        "fs_find",
+        "fs_write",
+        "fs_edit",
+    }
 
     ok = by_id[3]["result"]
     assert ok["isError"] is False
