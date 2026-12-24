@@ -17,6 +17,8 @@ export default defineConfig({
       "/voice": { target: BACKEND, changeOrigin: true },
       // 契约 v1.8.6：GET /fs/browse（选工作目录的服务端目录浏览器）。不代理 → Vite 自己 404。
       "/fs": { target: BACKEND, changeOrigin: true },
+      // 契约 v1.8.8：GET /media/{sid}/comfy_out/...（ComfyUI 产物预览）。不代理 → 图/视频加载失败。
+      "/media": { target: BACKEND, changeOrigin: true },
     },
   },
   test: {

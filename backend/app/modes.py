@@ -39,6 +39,10 @@ FS_SERVER = "fs"
 # 只有 full 才出现的 MCP 服务器（shell_run）：白名单前缀自动放行，其余弹人工确认。
 # 为什么不用 SDK 自带的 bash：它不做 cwd 约束，而且本机 Git bash 起不来（见 §0.17 / §0.19）。
 SHELL_SERVER = "shell"
+# ComfyUI 生图/生视频（docs/plan-subagents.md §0.22）：与 fs 同档位——work/outbound 的
+# **三档 permission 都挂**（它既不是"写本地文件"也不是"执行命令"，而是往外部服务提交作业；
+# 产物由它自己写进 workspace 的 comfy_out/，不碰其余文件）。chat 不挂（纯对话不出图）。
+COMFY_SERVER = "comfy"
 # chat + write 不是"降级成 read"，而是**拒绝**：chat 的产品承诺是纯对话、不碰文件。
 # 这句话同时是 422 的 detail 原文（前端直接展示），所以写成常量。
 WRITE_IN_CHAT_MESSAGE = "chat mode does not support write permission; use mode=work"
@@ -131,6 +135,34 @@ _OUTBOUND_PROMPT = (
     "search），另挂 voice 外呼 server。打电话是**不可撤销**的动作：只有用户明确要求、并且前端已经"
     "带着后端签发的授权令牌调用 voice 工具时才拨号；缺令牌、令牌过期、号码与令牌不一致，都不许拨号，"
     "改为让用户在前端点\"拨\"重新授权。\n\n" + _FS_TOOLS + "\n\n" + _CHANNELS
+)
+
+# ComfyUI 生图 / 生视频（docs/plan-subagents.md §0.22）：work/outbound 的**三档 permission 都挂**
+# `comfy`。四件事必须写进提示词，否则模型只会瞎猜：①工具名与调用形状（只有 mcp 网关可见）；
+# ②**先探活**再提交（不可达时它容易改参数重试，白烧时间）；③视频是异步的、要 comfy_job 轮询；
+# ④产物在 workspace/comfy_out，用 /media 链接给用户预览 —— 以及"用户没要求就别生图"。
+_COMFY_TOOLS = (
+    "生图 / 生视频走 mcp 下的 comfy 服务器（ComfyUI；本会话挂了它），调用形状 "
+    '{"action":"call","server":"comfy","name":<tool>,"arguments":{...}}：\n'
+    '- tool "comfy_status"，arguments {}：探活 + 看队列，返回 {ok, reachable, version, vram_free_gb,'
+    " queue_running, queue_pending}。**生成前先调它**：返回 error.code=comfy_unreachable 时服务不可达，"
+    "如实告诉用户（别接着提交，也别声称已经生成）。\n"
+    '- tool "comfy_generate_image"，arguments {"prompt":"a red cube on a white table, studio light",'
+    '"width":1344,"height":768,"steps":8}：文生图（Z-image Turbo，默认 1344×768、8 步、约 2 分钟）。'
+    "width/height 必须是 16 的倍数；wait_seconds 默认 180 秒，超时返回 job_id 与 status=running，"
+    "此时用 comfy_job 轮询，**不要重复提交同一个 prompt**。\n"
+    '- tool "comfy_generate_video"，arguments {"kind":"i2v","prompt":"<画面内容/动作/镜头>",'
+    '"image_path":"comfy_out/xxx.png","length":124}：生成带音频的视频（MiniMax H3）。'
+    "kind=i2v（首帧生成视频，tier 只有 balanced）或 kind=r2v（参考图生成视频，tier=fast 默认 / "
+    "quality 20+ 分钟）；image_path 必须是本会话工作目录内的图片路径；length 是帧数（24fps，"
+    "124≈5 秒，合法 = 17k+5）。**它默认提交即返回 job_id（不等待）**——视频要几分钟到几十分钟。\n"
+    '- tool "comfy_job"，arguments {"job_id":"<prompt_id>"}：查作业状态 {status: queued|running|done|error,'
+    " outputs}。轮询它（每次间隔几十秒，别连打）；status=done 时产物已经落在本会话工作目录的 "
+    "comfy_out/ 下，outputs[].url 形如 /media/<session_id>/comfy_out/<file>，**把这个链接给用户**"
+    "就能在对话里预览；status=error 时 error.message 是服务端给的原因，照实说。\n"
+    '- tool "comfy_cancel"，arguments {"job_id":"<prompt_id>"}：取消作业（不可撤销，只在用户要求时用）。\n'
+    "规矩：**用户没有要求时不要生成图片或视频**（一次视频是几分钟到几十分钟的卡时），"
+    "也不要为了\"看看效果\"自行抽卡；prompt 要按用户的原意写具体（主体 + 动作 + 镜头 + 光线/氛围）。"
 )
 
 # 权限后缀（契约 v1.8.3）：mode 决定"有什么能力"，permission 决定"能不能落盘"。
@@ -259,16 +291,21 @@ def normalize_permission(value: object = None) -> str:
 
 
 def with_permission(spec: ModeSpec, permission: object = None) -> ModeSpec:
-    """给一个基线 spec 叠加权限维度：三档都挂 `fs`（读也受管，§0.21），写工具只在 write/full 档
-    的 `tools/list` 里出现（`FS_ALLOW_WRITE`）；full 再追加 `shell` + 执行闸门说明。
+    """给一个基线 spec 叠加权限维度：三档都挂 `fs`（读也受管，§0.21）+ `comfy`（§0.22），
+    写工具只在 write/full 档的 `tools/list` 里出现（`FS_ALLOW_WRITE`）；full 再追加 `shell` +
+    执行闸门说明。
 
     叠加总是从**模式基线**（`SPECS[name]`）重算，不是在传入的 spec 上累加：所以
     `with_permission(write_spec, "read")` 会得到干净的 read 档，`fs` 不会被叠两遍。
 
+    `comfy` 为什么三档都挂（与 fs 同一条理由的镜像）：它不读写本会话以外的任何文件，
+    产物只落在 `<workspace>/comfy_out/` 里由它自己写；把"能不能出图"绑到"能不能写文件"上
+    只会让 read 档的会话在用户要一张图时哑掉。档位差别仍在 fs（写）与 shell（执行）上。
+
     chat + write / chat + full **都不产生 spec**，抛 `ModePermissionConflict`（端点 422）。
     门在这里而不是在提示词里：组合本身就不该存在，任何调用方（含直接渲染 `.mcp.json` 的人）
     都必须撞上同一道墙。full 是 write 的**超集**（fs 与 shell 两个 server 都在），不是替代。
-    chat + read 也不挂 fs：chat 的产品承诺是纯对话，连只读工具都不给。
+    chat + read 也不挂 fs/comfy：chat 的产品承诺是纯对话，连只读工具都不给。
     """
     perm = normalize_permission(permission)
     if perm != READ and spec.name == CHAT:
@@ -278,27 +315,18 @@ def with_permission(spec: ModeSpec, permission: object = None) -> ModeSpec:
     base = SPECS[spec.name] if spec.name in SPECS else spec
     if base.name == CHAT:
         return ModeSpec(CHAT, base.mcp_servers, base.tools, base.prompt_suffix, READ)
+    # 顺序即契约：comfy 排在 fs 前面，fs 永远是权限档追加的最后一个（full 再由 shell 收尾）。
+    servers = base.mcp_servers + (COMFY_SERVER, FS_SERVER)
+    prompt = base.prompt_suffix + "\n\n" + _COMFY_TOOLS
     if perm == READ:
-        return ModeSpec(
-            base.name,
-            base.mcp_servers + (FS_SERVER,),
-            base.tools,
-            base.prompt_suffix + "\n\n" + _READ_PROMPT,
-            READ,
-        )
+        return ModeSpec(base.name, servers, base.tools, prompt + "\n\n" + _READ_PROMPT, READ)
     if perm == WRITE:
-        return ModeSpec(
-            base.name,
-            base.mcp_servers + (FS_SERVER,),
-            base.tools,
-            base.prompt_suffix + "\n\n" + _WRITE_PROMPT,
-            WRITE,
-        )
+        return ModeSpec(base.name, servers, base.tools, prompt + "\n\n" + _WRITE_PROMPT, WRITE)
     return ModeSpec(
         base.name,
-        base.mcp_servers + (FS_SERVER, SHELL_SERVER),
+        servers + (SHELL_SERVER,),
         base.tools,
-        base.prompt_suffix + "\n\n" + _WRITE_PROMPT + "\n\n" + _SHELL_PROMPT,
+        prompt + "\n\n" + _WRITE_PROMPT + "\n\n" + _SHELL_PROMPT,
         FULL,
     )
 

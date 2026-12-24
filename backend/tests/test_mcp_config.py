@@ -34,11 +34,14 @@ def work_dir():
         shutil.rmtree(root, ignore_errors=True)
 
 # §0.21：`fs` 现在 work/outbound 的**三档权限都挂**（读也受管），所以它属于默认 work+read 的清单。
+# §0.22：`comfy`（ComfyUI 生图/生视频）同样三档都挂，超时 600s（要盖住 `comfy_generate_image`
+# 的 wait_seconds 上限 540s；视频默认不等，靠 comfy_job 轮询）。
 EXPECTED_TIMEOUTS = {
     "ask": 960_000,
     "agents": 360_000,
     "cordis": 60_000,
     "search": 60_000,
+    "comfy": 600_000,
     "fs": 600_000,
 }
 EXPECTED_ARGS = {
@@ -46,6 +49,7 @@ EXPECTED_ARGS = {
     "agents": ["backend/mcp/agents_server.py"],
     "cordis": ["backend/mcp/cordis_server.py"],
     "search": ["backend/mcp/search_server.py"],
+    "comfy": ["backend/mcp/comfy_server.py"],
     "fs": ["backend/mcp/fs_server.py"],
 }
 
@@ -90,6 +94,7 @@ def test_render_filters_by_mode_and_voice_script_is_env_overridable(monkeypatch,
         "agents",
         "cordis",
         "search",
+        "comfy",
         "fs",
     ]
     assert list(mcp_config.render_mcp_config(mode="outbound")["mcpServers"]) == [
@@ -98,6 +103,7 @@ def test_render_filters_by_mode_and_voice_script_is_env_overridable(monkeypatch,
         "cordis",
         "search",
         "voice",
+        "comfy",
         "fs",
     ]
     monkeypatch.setenv(mcp_config.VOICE_SCRIPT_ENV, "backend/mcp/ask_server.py")

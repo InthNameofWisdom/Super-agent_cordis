@@ -89,9 +89,9 @@ def test_mode_table_matches_the_contract():
     assert chat.tools == ("mcp",), "an mcp gateway needs at least one server to stay in the tool list"
     # §0.21：work/outbound 的默认（read）档也挂 fs —— 读也受 workspace 约束，SDK 自带的
     # read/ls/grep/find 已经被摘掉，所以文件工具面只剩 mcp 这一个网关工具。
-    assert work.mcp_servers == ("ask", "agents", "cordis", "search", "fs")
+    assert work.mcp_servers == ("ask", "agents", "cordis", "search", "comfy", "fs")
     assert work.tools == ("mcp",), "read/ls/grep/find 摘掉了：文件读写都走 mcp -> fs"
-    assert outbound.mcp_servers == ("ask", "agents", "cordis", "search", "voice", "fs")
+    assert outbound.mcp_servers == ("ask", "agents", "cordis", "search", "voice", "comfy", "fs")
     assert outbound.tools == work.tools, "outbound only adds the voice server"
     assert modes.normalize(None) == "work" and modes.normalize("  ") == "work"
     for name in modes.MODES:
@@ -121,8 +121,9 @@ def test_render_filters_servers_per_mode_and_keeps_the_interpreter():
     work = mcp_config.render_mcp_config(mode="work")["mcpServers"]
     outbound = mcp_config.render_mcp_config(mode="outbound")["mcpServers"]
     # §0.21：默认（read）档也挂 fs —— 读也受 workspace 约束。
-    assert list(work) == ["ask", "agents", "cordis", "search", "fs"]
-    assert list(outbound) == ["ask", "agents", "cordis", "search", "voice", "fs"]
+    # §0.22：comfy（生图/生视频）与 fs 同档位（work/outbound 三档都挂），排在 fs 前面。
+    assert list(work) == ["ask", "agents", "cordis", "search", "comfy", "fs"]
+    assert list(outbound) == ["ask", "agents", "cordis", "search", "voice", "comfy", "fs"]
     for server in outbound.values():
         assert server["command"] == sys.executable, "every server keeps the absolute interpreter"
 
@@ -133,6 +134,7 @@ def test_render_without_mode_stays_backward_compatible():
         "agents",
         "cordis",
         "search",
+        "comfy",
         "fs",
     }
 
@@ -148,7 +150,7 @@ def test_write_renders_the_requested_mode(work_dir: Path):
     assert list(json.loads(target.read_text(encoding="utf-8"))["mcpServers"]) == ["ask"]
     assert mcp_config.write_mcp_config(target, mode="outbound") == target
     written = json.loads(target.read_text(encoding="utf-8"))["mcpServers"]
-    assert set(written) == {"ask", "agents", "cordis", "search", "voice", "fs"}
+    assert set(written) == {"ask", "agents", "cordis", "search", "voice", "comfy", "fs"}
     assert not list(work_dir.glob(".mcp-config-*")), "atomic write leaves no temporary file"
 
 
@@ -195,6 +197,7 @@ def test_create_lock_keeps_config_and_create_atomic(work_dir: Path):
         "cordis",
         "search",
         "voice",
+        "comfy",
         "fs",
     )
     expected = {name: list(modes.spec_for(name).mcp_servers) for name in ("chat", "outbound")}
@@ -262,8 +265,8 @@ def test_stream_accepts_the_three_modes_and_records_the_snapshot(work_dir: Path)
     expected = {
         "chat": ["ask"],
         # §0.21：默认（read）档也挂 fs —— 读也受 workspace 约束。
-        "work": ["ask", "agents", "cordis", "search", "fs"],
-        "outbound": ["ask", "agents", "cordis", "search", "voice", "fs"],
+        "work": ["ask", "agents", "cordis", "search", "comfy", "fs"],
+        "outbound": ["ask", "agents", "cordis", "search", "voice", "comfy", "fs"],
     }
 
     async def scenario():
@@ -297,7 +300,7 @@ def test_stream_omitted_mode_defaults_to_work(work_dir: Path):
             sid = parse_sse(response.text)[0]["data"]["session_id"]
             state = (await client.get(f"/agent/{sid}/state")).json()
             assert state["mode"] == "work"
-            assert state["mcp_servers"] == ["ask", "agents", "cordis", "search", "fs"]
+            assert state["mcp_servers"] == ["ask", "agents", "cordis", "search", "comfy", "fs"]
         finally:
             await shutdown(app, client)
 
@@ -586,6 +589,7 @@ def test_write_mounts_the_fs_server_on_top_of_the_mode():
         "agents",
         "cordis",
         "search",
+        "comfy",
         "fs",
     )
     assert modes.spec_for("outbound", "write").mcp_servers == (
@@ -594,6 +598,7 @@ def test_write_mounts_the_fs_server_on_top_of_the_mode():
         "cordis",
         "search",
         "voice",
+        "comfy",
         "fs",
     )
     write = modes.spec_for("work", "write")
@@ -701,6 +706,7 @@ def test_stream_permission_write_mounts_fs_and_read_does_not(work_dir: Path):
                 "agents",
                 "cordis",
                 "search",
+                "comfy",
                 "fs",
             ]
             on_disk = json.loads(
@@ -872,6 +878,7 @@ def test_full_is_a_legal_permission_and_a_superset_of_write():
         "agents",
         "cordis",
         "search",
+        "comfy",
         "fs",
         "shell",
     )
@@ -881,6 +888,7 @@ def test_full_is_a_legal_permission_and_a_superset_of_write():
         "cordis",
         "search",
         "voice",
+        "comfy",
         "fs",
         "shell",
     )
@@ -955,6 +963,7 @@ def test_stream_permission_full_mounts_fs_and_shell(work_dir: Path):
                 "agents",
                 "cordis",
                 "search",
+                "comfy",
                 "fs",
                 "shell",
             ]

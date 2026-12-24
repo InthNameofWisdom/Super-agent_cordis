@@ -256,6 +256,22 @@ CALL_ID_PATTERN = re.compile(r"^c-[0-9a-f]{6,16}$")
 #: Contract §3.9.4's filename shape: safe stem + the two served extensions, nothing else.
 AUDIO_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]+\.(mp3|wav)$")
 AUDIO_MEDIA_TYPES = {".mp3": "audio/mpeg", ".wav": "audio/wav"}
+#: docs/plan-subagents.md §0.22: ComfyUI 产物的 Content-Type（`GET /media/{sid}/{path}`）。
+#: 未知扩展名一律 `application/octet-stream`（宁可让它下载，也不要谎报成 image/png 让浏览器瞎猜）。
+MEDIA_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".bmp": "image/bmp",
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+    ".mov": "video/quicktime",
+}
+#: 产物目录名：`<workspace>/comfy_out`（与 `mcp_config.COMFY_OUT_DIRNAME` 同一个常量，
+#: 一个给 comfy 子进程写、一个给这里读 —— 两处必须逐字一致）。
+COMFY_OUT_DIRNAME = mcp_config.COMFY_OUT_DIRNAME
 #: Same variable the plugin reads (`calls.EVIDENCE_ENV`) so both processes agree on one directory.
 VOICE_EVIDENCE_ENV = "VOICE_EVIDENCE_DIR"
 #: What a traversal attempt may never contain: separators, the parent dir, escapes, NUL.
@@ -519,12 +535,21 @@ class Runtime:
         except OSError:
             log.warning("could not pin the working directory to %s", ROOT_DIR, exc_info=True)
 
-    def _write_mcp_config(self, spec: modes.ModeSpec | None = None, workspace: str | None = None) -> None:
+    def _write_mcp_config(
+        self,
+        spec: modes.ModeSpec | None = None,
+        workspace: str | None = None,
+        session_id: str | None = None,
+    ) -> None:
         """The MCP servers must run under *this* interpreter (docs/sdk-notes §20): a bare
         `python` does not exist on most Ubuntu hosts, and the failure hides in SDK logs.
 
         `workspace` is this session's working directory; it becomes the fs/shell root inside the
         snapshot (docs/plan-ui.md §7.5.2). Omitted = the repo root (startup write).
+
+        `session_id` (docs/plan-subagents.md §0.22) is only used for the comfy server's
+        `COMFY_SESSION_ID`, which is what turns a generated file into a previewable
+        `/media/<sid>/comfy_out/<file>` link.
         """
         active = spec or modes.spec_for()
         target = mcp_config.write_mcp_config(
@@ -533,6 +558,7 @@ class Runtime:
             permission=active.permission,
             workspace=workspace,
             voice_override=self.settings.voice_mcp_script,
+            session_id=session_id,
         )
         if target is None:
             log.warning(
@@ -547,6 +573,9 @@ class Runtime:
         Called by the registry *inside* its create lock: two sessions created concurrently in
         different modes would otherwise race on one file and mount the wrong servers -- and the
         same race exists for two sessions with different working directories.
+
+        **不含 session_id**（这一层拿不到它：`sessions.py` 先调 prepare_mcp 再调工厂）。真正落盘
+        带 sid 的那一份由 `_create_session` 在同一个锁里重写（见那里的注释）。
         """
         self._write_mcp_config(spec, workspace)
         log.debug(
@@ -682,8 +711,15 @@ class Runtime:
         mode: str | "modes.ModeSpec" | None = None,
         workspace: str | None = None,
     ) -> Any:
-        """A top-level session: its tool set and prompt come from the mode, not from AGENT_TOOLS."""
+        """A top-level session: its tool set and prompt come from the mode, not from AGENT_TOOLS.
+
+        `_write_mcp_config(..., session_id=…)` 在这里重写一次 `.mcp.json`：`sessions.py` 的
+        create 锁里先调 `prepare_mcp(spec, ws)`（那时还没有 sid）再调本工厂，所以"带 sid 的
+        那一份"只能在这里落盘 —— 仍在同一个 create 锁内（工厂就是在锁里被 await 的），
+        所以 Session.create 读到的仍是这台会话自己的快照，不会与别人串（docs/plan-subagents.md §0.22）。
+        """
         spec = modes.as_spec(mode)
+        self._write_mcp_config(spec, normalize_workspace(workspace), session_id=session_id)
         return await self._spawn_session(
             spec.tools,
             self._system_prompt(spec),
@@ -1612,6 +1648,41 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not target.is_file():
             raise HTTPException(status_code=404, detail="audio file not found")
         return FileResponse(target, media_type=AUDIO_MEDIA_TYPES[target.suffix.lower()])
+
+    @app.get("/media/{session_id}/{path:path}")
+    async def media_file(session_id: str, path: str) -> FileResponse:
+        """docs/plan-subagents.md §0.22: 给对话里预览 ComfyUI 产物用的只读媒体端点。
+
+        面很窄，故意的 —— 只服务**该会话 workspace 的 `comfy_out/` 目录下的文件**：
+
+        1. session 不认识（内存里没有、台账里也没有）→ 404，一个字节都不谈；
+        2. 目标是 `(workspace / <path>).resolve()`（`<path>` 里带着 `comfy_out/...`，与
+           comfy 工具返回的链接一一对应），并且必须仍落在 `workspace/comfy_out` 之内 ——
+           `..` 逃逸、绝对路径、`comfy_out` 里指向外面的符号链接，`resolve()` 之后都只是
+           "不在那个目录里"，一律 403（和 `/voice/audio` 同一条思路：拒掉，不去"清洗"字符串）；
+        3. 只给文件（目录 404）：**不列目录**，因为 URL 的形状就是"某个产物文件"。
+
+        `FileResponse` 自己处理 `Range`，所以视频能在 `<video>` 里拖进度条。
+        """
+        entry = runtime.registry.peek(session_id)
+        workspace = entry.workspace if entry is not None else None
+        if workspace is None:
+            row = runtime.store.get(session_id)
+            workspace = entry_workspace(row) if row is not None else None
+        if workspace is None:
+            raise HTTPException(status_code=404, detail="session not found")
+        root = (Path(workspace) / COMFY_OUT_DIRNAME).resolve()
+        if "\x00" in path:
+            raise HTTPException(status_code=403, detail="path must not contain NUL")
+        target = (Path(workspace) / path).resolve()
+        if not target.is_relative_to(root):
+            log.warning("media refused: %s is outside %s", target, root)
+            raise HTTPException(status_code=403, detail="resolved path escapes comfy_out")
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail="file not found")
+        return FileResponse(
+            target, media_type=MEDIA_TYPES.get(target.suffix.lower(), "application/octet-stream")
+        )
 
     @app.get("/agent/{session_id}/stats")
     async def stats(session_id: str) -> dict[str, Any]:

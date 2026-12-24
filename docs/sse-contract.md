@@ -474,6 +474,30 @@ SDK 在 `Session.create(cwd=…)` 时读 `<cwd>/.mcp.json` 快照（sdk-notes §
 > - `.mcp.json` 是"最后一台会话赢了"的共享快照（`Session.create` 的快照仍由 create 锁保护，不会挂错 server）。
 > - 真实 SDK 的 `cwd` 必须指向 `.mcp.json` 所在目录（见上一节"SDK `cwd` 与 workspace 的关系"）——否则会话一个工具都没有。
 
+### ComfyUI 生图 / 视频（v1.8.8）
+
+MCP 服务器 **`comfy`**（挂在 **work / outbound 的三档 permission 都挂**，`chat` 不挂）。后端地址与凭据来自后端环境：`COMFYUI_BASE_URL`、`COMFYUI_API_KEY`（**不要写进仓库**；`mcp_config` 渲染时注入，key 为空就不写这个键）。
+
+| 工具 | 作用 |
+|---|---|
+| `comfy_status` | 探活：`{ok, reachable, version, vram_free_gb?, queue_running, queue_pending}`；不可达 → `comfy_unreachable` / `comfy_http_error` |
+| `comfy_generate_image {prompt, negative?, width?, height?, steps?, seed?, wait_seconds?}` | Z-Image Turbo（默认 1344×768、8 步）；`width/height` 必须是 **16 的倍数**否则 `comfy_bad_args`；**`wait_seconds` 默认 180**（到点没出结果就返回 `status` + `job_id`） |
+| `comfy_generate_video {kind:"i2v"\|"r2v", prompt, image_path, tier?, length?, seed?, wait_seconds?}` | `i2v` 只支持 `balanced`（H3 fl2va + 8 步 LoRA）；`r2v` 支持 `fast`（4 步 LoRA，默认）/ `quality`（20 步，实测约 21 分钟）；`image_path` 必须是 workspace 内图片（先 `POST /upload/image`）；**`wait_seconds` 默认 0**（提交即返回 `job_id`） |
+| `comfy_job {job_id}` | 查状态：`queued / running / done / error`；`done` 时把产物下载到 `<workspace>/comfy_out/` 并返回 `{path, url:"/media/{sid}/comfy_out/…", kind}` |
+| `comfy_cancel {job_id}` | `POST /interrupt` + `/queue` 删除；如实区分 `interrupt_sent/delete_sent` 与 `cancelled/still_queued`（这两个 API 是异步生效的） |
+
+- **`job_id` 就是 ComfyUI 的 `prompt_id`**；状态真源是 ComfyUI 的 `/history` 与 `/queue`（MCP 子进程重启后仍可按 id 查到）；
+- **`length` 约束**：H3 图的 `lengthGrid = [17, 5]` → 合法帧数 `17k + 5`（`124 = 17×7+5` ≈ 5s@24fps）；非网格值**向上吸附**；超过 `maxDurationFrames = 310`（吸附后上限 294）→ `comfy_bad_args`；
+- 错误码：`comfy_unreachable / comfy_http_error / comfy_bad_args / comfy_outside_root / comfy_not_found / comfy_graph_rejected / comfy_job_failed / comfy_io_error`（全部 `isError:true` + `{"ok":false,"error":{code,message}}`）；
+- **权重名以 `/object_info` 为准**（zimage：`z_image_turbo_bf16` + `qwen_3_4b`(type=lumina2) + `ae`；i2v balanced：`minimax_h3_fl2va_pruned_int8_convrot` + LoRA `minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16` + CLIP `qwen3vl_32b_minimax_h3_nvfp4_awq` + VAE `minimax_h3_video_vae_int8_convrot` + audio `minimax_h3_audio_vae_fp32`；r2v：`minimax_h3_ref2va_pruned_int8_convrot`，fast 加 LoRA `minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16`）；
+- 三个 graph 的来源写在 `backend/mcp/comfy_workflows/README.md`（zimage 来自交接文档 §5.1；h3 三张改编自 DSH `dsh-short-video-studio` 的 manifest，并替换了服务器上没有的 VAE/LoRA 文件名、删掉了服务器没装的 `OpenH3SaveRefinedLatent` 节点）。
+
+#### GET /media/{session_id}/{path:path} -> 200
+
+- **只服务该会话 workspace 下 `comfy_out/` 里的文件**：`(workspace / path).resolve()` 必须 `is_relative_to(workspace / "comfy_out")`；越界（`..`、绝对路径、符号链接逃逸）→ **403**；session 不存在 → **404**；目录 → **404**（不列目录）；未知扩展名 → 404；
+- `Content-Type` 按扩展名（png/jpg/webp/gif/mp4/webm）；`FileResponse` 原生支持 **Range**（视频拖动 → **206**）；
+- 前端在 5175 走 vite 代理 `/media`（**新增的代理前缀要同步进 `vite.config.ts`**）。
+
 ### 外呼授权令牌（HMAC，无共享状态）
 
 #### POST /agent/{session_id}/voice/approval -> 200

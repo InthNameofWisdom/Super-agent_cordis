@@ -53,6 +53,11 @@ SERVERS: tuple[tuple[str, str, int], ...] = (
     # SHELL_ASK_HTTP_TIMEOUT_SECONDS，见那里的阶梯 后端 TTL 300s < 540s）+ 命令自身的上限
     # 300s（MAX_TIMEOUT_MS）= 840s < 900s。给短了，SDK 会在用户还在想的时候先把调用判死。
     (modes.SHELL_SERVER, "backend/mcp/shell_server.py", 900_000),
+    # ComfyUI 生图/生视频（docs/plan-subagents.md §0.22）：work/outbound 的**三档权限都挂**。
+    # 超时 600s：`comfy_generate_image` 的 wait_seconds 默认 180s、上限 540s（MAX_WAIT_SECONDS），
+    # 600s 才盖得住"人让它多等一会儿"这件事；`comfy_generate_video` 默认 wait_seconds=0
+    #（提交即返回 job_id），视频的 20+ 分钟靠 comfy_job 轮询，不靠这个超时。
+    (modes.COMFY_SERVER, "backend/mcp/comfy_server.py", 600_000),
     # 外呼 server（契约 §3.9 的 voice 工具）：只在 outbound 模式下出现在配置里。
     # 它住在插件目录里，核心 app **不 import 它**（守卫 grep 必须为空）——这里只是子进程的
     # 脚本路径，所以按段拼出来，免得把"导入方向"的守卫和"子进程路径"混成一件事。
@@ -76,6 +81,16 @@ FS_ROOT_ENV = "FS_WRITE_ROOT"
 SHELL_ROOT_ENV = "SHELL_ROOT"
 # fs 的写工具开关（§0.21）：read 档 = "0"（只有 fs_read/fs_ls/fs_grep/fs_find），write/full = "1"。
 FS_ALLOW_WRITE_ENV = "FS_ALLOW_WRITE"
+# comfy server 的五个 env（名字与 `backend/mcp/comfy_server.py` 里的常量一一对应）。
+# `COMFYUI_API_KEY` **只注入、不打印**（日志/报错里都没有它）；空值时不写这个键，
+# 免得"配了个空串"看起来像配好了。
+COMFY_BASE_ENV = "COMFYUI_BASE_URL"
+COMFY_KEY_ENV = "COMFYUI_API_KEY"
+COMFY_SESSION_ENV = "COMFY_SESSION_ID"
+COMFY_OUT_ROOT_ENV = "COMFY_OUT_ROOT"
+COMFY_WORKSPACE_ENV = "COMFY_WORKSPACE"
+#: ComfyUI 产物目录名：`<workspace>/comfy_out`（后端 `GET /media/{sid}/comfy_out/...` 也只服务它）。
+COMFY_OUT_DIRNAME = "comfy_out"
 # 后端自己的回环地址：本仓库的约定端口是 8000（与 ask_server 的 DEFAULT_BACKEND 一致）。
 DEFAULT_BACKEND_URL = "http://127.0.0.1:8000"
 
@@ -113,7 +128,12 @@ def _script_for(key: str, overrides: dict[str, str]) -> str:
     return voice_script() if key == modes.VOICE_SERVER else SERVER_TABLE[key][0]
 
 
-def _server_env(key: str, workspace: Path, permission: str = modes.DEFAULT_PERMISSION) -> dict[str, str] | None:
+def _server_env(
+    key: str,
+    workspace: Path,
+    permission: str = modes.DEFAULT_PERMISSION,
+    session_id: str | None = None,
+) -> dict[str, str] | None:
     """`fs`/`shell` 的根与确认通道由**生成配置的人**钉死：子进程读到的是绝对路径与 URL，
     而不是靠 cwd 或默认值猜。
 
@@ -131,6 +151,10 @@ def _server_env(key: str, workspace: Path, permission: str = modes.DEFAULT_PERMI
     `FS_ALLOW_WRITE`：**permission 档位的唯一落地点**（§0.21）。read → "0"（fs 只发 4 个只读
     工具），write/full → "1"（多出 fs_write/fs_edit）。写死成 "0"/"1" 而不是省略，是为了让
     "这台会话能不能写"在快照里可查，也不受后端环境里恰好有个同名变量影响。
+
+    `comfy`（§0.22）拿到 5 个：ComfyUI 地址与令牌（令牌**只写进这份 gitignore 的快照**，
+    从不进日志）、本会话 id（拼 `/media/<sid>/comfy_out/...` 用）、产物目录
+    `COMFY_OUT_DIRNAME`（= `<workspace>/comfy_out`）、以及 workspace 本身（`image_path` 的解析根）。
     """
     if key == modes.FS_SERVER:
         return {
@@ -140,6 +164,17 @@ def _server_env(key: str, workspace: Path, permission: str = modes.DEFAULT_PERMI
         }
     if key == modes.SHELL_SERVER:
         return {SHELL_ROOT_ENV: str(workspace), SHELL_ASK_ENV: ask_backend_url()}
+    if key == modes.COMFY_SERVER:
+        env = {
+            COMFY_BASE_ENV: (os.getenv(COMFY_BASE_ENV) or "").strip().rstrip("/"),
+            COMFY_SESSION_ENV: (session_id or "").strip(),
+            COMFY_OUT_ROOT_ENV: str(Path(workspace) / COMFY_OUT_DIRNAME),
+            COMFY_WORKSPACE_ENV: str(workspace),
+        }
+        api_key = (os.getenv(COMFY_KEY_ENV) or "").strip()
+        if api_key:
+            env[COMFY_KEY_ENV] = api_key
+        return env
     return None
 
 
@@ -152,11 +187,16 @@ def render_mcp_config(
     workspace: str | Path | None = None,
     servers: Iterable[str] | None = None,
     voice_override: str | None = None,
+    session_id: str | None = None,
 ) -> dict[str, Any]:
     """与样例同结构的配置：`command` 是解释器绝对路径，server 集合由 mode/permission 决定。
 
     `servers` 显式指定时优先于 mode/permission（测试与验收用的窄口子）；都不给 = work + read。
     `workspace` 是本会话的工作目录（省略 = 仓库根），写进 fs/shell 的 `env` 当根。
+    `session_id`（§0.22）只用于 comfy 的 `COMFY_SESSION_ID`：它决定工具返回的预览链接是
+    `/media/<sid>/comfy_out/...`。省略 = 空串（comfy 工具照样能出图，只是 `url` 为 null）。
+    调用方是 `main.py` 的 `_create_session`：只有那一刻才拿得到 session id（`sessions.py` 的
+    create 锁里先调 prepare_mcp 再建会话，中间没有 sid）。
     """
     python = str(interpreter or sys.executable)
     root = repo_root(backend_dir)
@@ -181,7 +221,7 @@ def render_mcp_config(
             "args": [relative],
             "requestTimeoutMs": timeout_ms,
         }
-        env = _server_env(key, ws, perm)
+        env = _server_env(key, ws, perm, session_id)
         if env:
             entry["env"] = env
         rendered[key] = entry
@@ -197,6 +237,7 @@ def render_mcp_config_text(
     workspace: str | Path | None = None,
     servers: Iterable[str] | None = None,
     voice_override: str | None = None,
+    session_id: str | None = None,
 ) -> str:
     payload = render_mcp_config(
         interpreter,
@@ -206,6 +247,7 @@ def render_mcp_config_text(
         workspace=workspace,
         servers=servers,
         voice_override=voice_override,
+        session_id=session_id,
     )
     return json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
 
@@ -219,6 +261,7 @@ def write_mcp_config(
     permission: str | None = None,
     workspace: str | Path | None = None,
     voice_override: str | None = None,
+    session_id: str | None = None,
 ) -> Path | None:
     """原子写（mkstemp + os.replace）；内容逐字节相同时不动文件。失败返回 None，不抛。
 
@@ -236,6 +279,7 @@ def write_mcp_config(
         permission=permission,
         workspace=workspace,
         voice_override=voice_override,
+        session_id=session_id,
     )
     payload = text.encode("utf-8")
     try:
