@@ -1,12 +1,12 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed } from "vue";
 
 /**
  * 消息正文（M4）：``` 代码块单独成块（等宽 + --sa-code-bg + 右上角「复制」），
- * 行内 `code` 给可读底色；超过 12 行折叠，给「展开全部」。
+ * 行内 `code` 给可读底色；/media 产物就地内嵌成图片/视频。
  *
- * 纯展示：文本进来，折叠/复制是本地 UI 状态，不碰任何会话状态。
- * 折叠只压高度（内容仍全在 DOM 里）——复制与查找都不会因为折叠而拿不到文字。
+ * 默认整条全展开：不做行数折叠（用户两次反馈「不想再点展开全部」，
+ * 而且折叠会把内嵌的图片/视频一起裁掉）。复制是本地 UI 状态，不碰任何会话状态。
  */
 interface Props {
   text: string;
@@ -15,11 +15,6 @@ interface Props {
 }
 
 const props = withDefaults(defineProps<Props>(), { reasoning: false });
-
-/** 折叠门槛：超过这么多行就折。 */
-const FOLD_LINE_LIMIT = 12;
-
-const expanded = ref(false);
 
 interface Fence {
   type: "fence";
@@ -118,11 +113,6 @@ function proseParts(text: string): Part[] {
   return out;
 }
 
-const lineCount = computed(() => (props.text ?? "").split("\n").length);
-const folded = computed(() => lineCount.value > FOLD_LINE_LIMIT && !expanded.value);
-/** 折叠时只露出前 12 行，按钮写清还有多少行没看。 */
-const hiddenLines = computed(() => Math.max(lineCount.value - FOLD_LINE_LIMIT, 0));
-
 async function copy(code: string, event: Event): Promise<void> {
   const button = event.currentTarget as HTMLButtonElement | null;
   try {
@@ -136,7 +126,7 @@ async function copy(code: string, event: Event): Promise<void> {
 
 <template>
   <div class="msg" :data-reasoning="reasoning ? 'true' : undefined">
-    <div class="msg__body" :data-folded="folded ? 'true' : undefined">
+    <div class="msg__body">
       <template v-for="(segment, index) in segments" :key="index">
         <div v-if="segment.type === 'fence'" class="codeblock">
           <div class="codeblock__head">
@@ -157,15 +147,6 @@ async function copy(code: string, event: Event): Promise<void> {
         <pre v-else class="text"><template v-for="(part, partIndex) in proseParts(segment.text)" :key="partIndex"><code v-if="part.kind === 'code'" class="inlinecode">{{ part.text }}</code><a v-else-if="part.kind === 'image'" class="media" :href="part.url" :title="part.text || part.url" target="_blank" rel="noopener noreferrer"><img class="media__img" :src="part.url" :alt="part.text" /></a><video v-else-if="part.kind === 'video'" class="media__video" :src="part.url" controls playsinline preload="metadata"></video><span v-else>{{ part.text }}</span></template></pre>
       </template>
     </div>
-    <button
-      v-if="lineCount > FOLD_LINE_LIMIT"
-      type="button"
-      class="msg__fold"
-      :aria-expanded="expanded"
-      @click="expanded = !expanded"
-    >
-      {{ expanded ? "收起" : `展开全部（还有 ${hiddenLines} 行）` }}
-    </button>
   </div>
 </template>
 
@@ -178,17 +159,12 @@ async function copy(code: string, event: Event): Promise<void> {
   max-width: 100%;
 }
 
-/* 折叠：只压高度。12 行 ≈ 12 × 1.6em，超出部分隐藏，按钮在下面。 */
+/* 正文整条全展开：不设 max-height / overflow 裁剪，内嵌的图片与视频永远完整可见。 */
 .msg__body {
   display: flex;
   flex-direction: column;
   gap: var(--ant-margin-xs);
   min-width: 0;
-}
-
-.msg__body[data-folded="true"] {
-  overflow: hidden;
-  max-height: calc(12 * 1.6em);
 }
 
 .text {
@@ -293,24 +269,5 @@ async function copy(code: string, event: Event): Promise<void> {
   font-size: var(--ant-font-size-sm);
   line-height: 1.6;
   white-space: pre;
-}
-
-/* 「展开全部」：一枚安静的次按钮，落在正文左下角。 */
-.msg__fold {
-  align-self: flex-start;
-  height: var(--ant-control-height-sm, var(--ant-control-height));
-  padding: 0 var(--ant-padding-xs);
-  border: var(--ant-line-width, 1px) solid var(--sa-border-subtle, var(--ant-color-border-secondary));
-  border-radius: var(--ant-border-radius);
-  background: transparent;
-  color: var(--ant-color-text-secondary);
-  font-family: inherit;
-  font-size: var(--ant-font-size-sm);
-  cursor: pointer;
-}
-
-.msg__fold:hover {
-  border-color: var(--ant-color-primary-border);
-  color: var(--ant-color-primary);
 }
 </style>

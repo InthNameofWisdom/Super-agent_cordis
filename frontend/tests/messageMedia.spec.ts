@@ -131,19 +131,31 @@ describe("代码不被动：代码块与行内 code 里的路径保持文字", (
   });
 });
 
-describe("回归：折叠与复制照常工作", () => {
-  it("长消息（含媒体）仍折叠并给「展开全部」，按钮可展开", async () => {
+describe("回归：长消息（含媒体）默认全展开、复制照常工作", () => {
+  it("含图片的长消息永不裁剪：没有折叠态、没有「展开全部」，每一行与图片都在", () => {
     const body = Array.from({ length: 18 }, (_, index) => `第 ${index + 1} 行`).join("\n");
     const wrapper = mount(MessageText, { props: { text: `${body}\n![图](${PNG})` } });
 
-    expect(wrapper.find(".msg__body").attributes("data-folded")).toBe("true");
-    const fold = wrapper.find(".msg__fold");
-    expect(fold.text()).toContain("展开全部");
-    expect(wrapper.find("img").exists()).toBe(true); // 折叠只压高度，内容仍在 DOM
-
-    await fold.trigger("click");
+    // 折叠（含「展开全部」按钮与 data-folded 裁切容器）已删：用户两次反馈不想再点展开
     expect(wrapper.find(".msg__body").attributes("data-folded")).toBeUndefined();
-    expect(wrapper.find(".msg__fold").text()).toBe("收起");
+    expect(wrapper.find(".msg__fold").exists()).toBe(false);
+    // 默认全展开：首尾两行都在，图片也完整存在（不再被 max-height 切掉）
+    expect(wrapper.text()).toContain("第 1 行");
+    expect(wrapper.text()).toContain("第 18 行");
+    expect(wrapper.find("img").exists()).toBe(true);
+    expect(wrapper.find("img").attributes("src")).toBe(PNG);
+  });
+
+  it("含视频的长消息同样不被裁剪：video 留在正文里且没有折叠按钮", () => {
+    const body = Array.from({ length: 30 }, (_, index) => `说明 ${index + 1}`).join("\n");
+    const wrapper = mount(MessageText, { props: { text: `${body}\n${MP4}` } });
+
+    expect(wrapper.find(".msg__fold").exists()).toBe(false);
+    expect(wrapper.find(".msg__body").attributes("data-folded")).toBeUndefined();
+    const video = wrapper.find("video");
+    expect(video.exists()).toBe(true);
+    expect(video.attributes("src")).toBe(MP4);
+    expect(wrapper.text()).toContain("说明 30");
   });
 
   it("复制按钮仍把代码原文写进剪贴板", async () => {

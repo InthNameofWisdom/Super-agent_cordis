@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, h } from "vue";
+import { computed, h, ref } from "vue";
 import { Button, Dropdown, Menu, Typography } from "ant-design-vue";
 import type { MenuProps } from "ant-design-vue";
 import { Sender } from "ant-design-x-vue";
@@ -116,10 +116,32 @@ const permissionMenuItems = computed<MenuProps["items"]>(() =>
 function onSenderValue(value: string): void {
   emit("update:value", value);
 }
+
+/** form 元素：清 DOM 时用它找那个唯一的 textarea（hero/dock 任一时刻只存在一个）。 */
+const formEl = ref<HTMLFormElement | null>(null);
+
+/**
+ * 提交入口（Enter / 发送按钮 / form submit 三条路都归这里）。
+ *
+ * 为什么发完还要自己清一次 DOM：Sender 是受控的，但里面 ant-design-vue 的 TextArea 还留着一层
+ * stateValue，而浏览器会在 Enter 提交之后补发一次原生 `change`（e.target.value 仍是刚发出去的旧文本）。
+ * 那一拍里组件树还没重渲染到「已清空」，antd 就把旧文本当成新输入经 `update:value` 回写给 v-model
+ * —— 父组件刚清空的 prompt 又被填回旧文本，输入框永远清不掉。
+ * 所以在提交的同时把 textarea 的 DOM 值先清成 ""：受控值随后由父组件清空，DOM 与状态始终一致，
+ * 之后的 change 事件带的就是空字符串（也会被 antd 的 stateValue 判成"没变化"而直接 return），
+ * 旧文本再也回写不进来。
+ */
+function onSenderSubmit(): void {
+  emit("send");
+  const el = formEl.value?.querySelector("textarea");
+  // 没放行（流式中 / 只有空白）时 send() 会直接 return、prompt 不会被清，这里也不能动 DOM，免得吃掉草稿。
+  if (!props.canSend || !el || el.value === "") return;
+  el.value = "";
+}
 </script>
 
 <template>
-  <form class="composer" :class="{ hero__composer: isHero }" @submit.prevent="emit('send')">
+  <form ref="formEl" class="composer" :class="{ hero__composer: isHero }" @submit.prevent="onSenderSubmit">
     <!--
       工作目录（Codex 的「选择项目」）：空会话卡片顶部一枚 chip，点开服务端目录浏览器。
       会话开始后工作目录固定（后端 409），chip 只读——按钮禁用，不再渲染浏览器。
@@ -154,7 +176,7 @@ function onSenderValue(value: string): void {
       :styles="inputStyles"
       :placeholder="placeholder"
       @update:value="onSenderValue"
-      @submit="emit('send')"
+      @submit="onSenderSubmit"
     >
       <template #footer>
         <div class="composer__tools">
@@ -232,7 +254,7 @@ function onSenderValue(value: string): void {
       :styles="inputStyles"
       :placeholder="placeholder"
       @update:value="onSenderValue"
-      @submit="emit('send')"
+      @submit="onSenderSubmit"
     >
       <template #suffix>
         <Button type="primary" html-type="submit" :disabled="!canSend" :loading="streaming">

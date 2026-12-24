@@ -11,7 +11,7 @@ import type { TurnView } from "../src/lib/turnModel";
 
 /**
  * M4：对话区打磨。
- * 工具步骤三态卡（默认折叠/失败默认展开）、代码块+复制、长消息折叠、
+ * 工具步骤三态卡（默认折叠/失败默认展开）、代码块+复制、长消息默认全展开（不折叠）、
  * 流式指示、整轮失败重试、三种空态统一视觉 —— 每条都对着真实 DOM 与真实事件。
  */
 
@@ -151,27 +151,30 @@ describe("代码块：等宽 + 复制", () => {
   });
 });
 
-describe("长消息折叠", () => {
+describe("长消息默认全展开", () => {
   const lines = (count: number): string =>
     Array.from({ length: count }, (_, index) => `第 ${index + 1} 行`).join("\n");
 
-  it("12 行以内不折；超过 12 行折叠并给「展开全部」", async () => {
+  it("12 行与 20 行同等对待：一律全展开，没有「展开全部」按钮可点", () => {
     const short = mount(MessageText, { props: { text: lines(12) } });
     expect(short.find(".msg__fold").exists()).toBe(false);
     expect(short.find(".msg__body").attributes("data-folded")).toBeUndefined();
 
+    // 超长消息不再有折叠态：默认就是全部内容，不需要用户点「展开全部」
     const long = mount(MessageText, { props: { text: lines(20) } });
-    expect(long.find(".msg__body").attributes("data-folded")).toBe("true");
-    // 折叠只压高度：文字仍然全在 DOM 里（查找/复制不会拿不到）
-    expect(long.text()).toContain("第 20 行");
-    const fold = long.find(".msg__fold");
-    expect(fold.text()).toContain("展开全部");
-    expect(fold.text()).toContain("还有 8 行");
-
-    await fold.trigger("click");
+    expect(long.find(".msg__fold").exists()).toBe(false);
     expect(long.find(".msg__body").attributes("data-folded")).toBeUndefined();
-    expect(long.find(".msg__fold").text()).toBe("收起");
-    expect(long.find(".msg__fold").attributes("aria-expanded")).toBe("true");
+    expect(long.text()).toContain("第 1 行");
+    expect(long.text()).toContain("第 20 行");
+  });
+
+  it("折叠的裁剪实现已从组件里删除（.msg__body 不再有 max-height 裁切）", () => {
+    const css = source("src/components/MessageText.vue");
+    // 根因就是 .msg__body[data-folded] 上的 max-height 把含图片/视频的整段 prose 一起裁了
+    expect(css).not.toContain("FOLD_LINE_LIMIT");
+    expect(css).not.toContain('data-folded="true"');
+    expect(css).not.toContain("msg__fold");
+    expect(css).not.toContain("max-height: calc(12 * 1.6em)");
   });
 });
 
