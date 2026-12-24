@@ -51,16 +51,70 @@ const segments = computed<Segment[]>(() => {
   return out.length ? out : [{ type: "prose", text: source }];
 });
 
-/** 行内 code：`...`（不跨行）。切成片段渲染，不用 v-html。 */
-const INLINE = /(`[^`\n]+`)/g;
+/**
+ * 行内 code (`...`) 与 ComfyUI 产物预览（`/media/{sid}/comfy_out/...`）。
+ * 只认同源 `/media/...`：任何外链都不变成 <img>/<video>（安全）。
+ * 切成片段渲染，不用 v-html。code 之外的裸路径（工具结果/回答里的常见形态）也认。
+ */
+const VIDEO_EXT = /\.(?:mp4|webm)$/i;
+const IMAGE_EXT = /\.(?:png|jpe?g|webp|gif|avif)$/i;
+/** 1=行内 code，2/3=![alt](/media/..)，4/5=[x](/media/..)，6=裸路径。 */
+const TOKEN =
+  /(`[^`\n]+`)|!\[([^\]]*)\]\((\/media\/[^)\s]+)\)|\[[^\]]*\]\((\/media\/[^)\s]+)\)|(\/media\/[A-Za-z0-9_\-./%]+)/g;
 
-function inlineParts(text: string): { code: boolean; text: string }[] {
-  const out: { code: boolean; text: string }[] = [];
-  for (const piece of text.split(INLINE)) {
-    if (!piece) continue;
-    const isCode = piece.length > 1 && piece.startsWith("`") && piece.endsWith("`");
-    out.push({ code: isCode, text: isCode ? piece.slice(1, -1) : piece });
+interface Part {
+  kind: "text" | "code" | "image" | "video";
+  text: string;
+  url: string;
+}
+
+function mediaKind(url: string): "image" | "video" | null {
+  if (VIDEO_EXT.test(url)) return "video";
+  if (IMAGE_EXT.test(url)) return "image";
+  return null;
+}
+
+function proseParts(text: string): Part[] {
+  const out: Part[] = [];
+  const push = (kind: Part["kind"], value: string, url = ""): void => {
+    if (!value) return;
+    const last = out[out.length - 1];
+    // 相邻纯文本合并：不因为识别过媒体而多出空片段
+    if (kind === "text" && last && last.kind === "text") last.text += value;
+    else out.push({ kind, text: value, url });
+  };
+  const pushMedia = (url: string, label: string): boolean => {
+    const kind = mediaKind(url);
+    if (!kind) return false;
+    out.push({ kind, text: label, url });
+    return true;
+  };
+
+  let cursor = 0;
+  TOKEN.lastIndex = 0;
+  for (;;) {
+    const match = TOKEN.exec(text);
+    if (!match) break;
+    push("text", text.slice(cursor, match.index));
+    const [raw, code, imageAlt, imageUrl, linkUrl, bare] = match;
+    if (code !== undefined) {
+      push("code", code.slice(1, -1));
+    } else if (imageUrl !== undefined) {
+      if (!pushMedia(imageUrl, imageAlt ?? "")) push("text", raw);
+    } else if (linkUrl !== undefined) {
+      if (!pushMedia(linkUrl, "")) push("text", raw);
+    } else if (bare !== undefined) {
+      // 前面还粘着 URL 字符（https://host/media/.. 或 //host/media/..）：不是同源 /media 产物
+      const prev = match.index > 0 ? text[match.index - 1] : "";
+      // 裸路径可能紧跟句子标点（「见图 /media/..png。」）：剥掉尾部标点再判定
+      const trimmed = bare.replace(/[.,;:]+$/, "");
+      if (prev && /[A-Za-z0-9_.:/@%-]/.test(prev)) push("text", bare);
+      else if (trimmed && pushMedia(trimmed, "")) push("text", bare.slice(trimmed.length));
+      else push("text", bare);
+    }
+    cursor = match.index + raw.length;
   }
+  push("text", text.slice(cursor));
   return out;
 }
 
@@ -98,8 +152,9 @@ async function copy(code: string, event: Event): Promise<void> {
           </div>
           <pre class="codeblock__code">{{ segment.code }}</pre>
         </div>
-        <!-- 正文沿用 <pre>：换行/BLANK 原样保真，行内 code 仍被切成可上色的片段。 -->
-        <pre v-else class="text"><template v-for="(part, partIndex) in inlineParts(segment.text)" :key="partIndex"><code v-if="part.code" class="inlinecode">{{ part.text }}</code><span v-else>{{ part.text }}</span></template></pre>
+        <!-- 正文沿用 <pre>：换行/BLANK 原样保真，行内 code 仍被切成可上色的片段，
+             /media/... 产物就地内嵌成图片/视频（点击图片在新标签打开）。 -->
+        <pre v-else class="text"><template v-for="(part, partIndex) in proseParts(segment.text)" :key="partIndex"><code v-if="part.kind === 'code'" class="inlinecode">{{ part.text }}</code><a v-else-if="part.kind === 'image'" class="media" :href="part.url" :title="part.text || part.url" target="_blank" rel="noopener noreferrer"><img class="media__img" :src="part.url" :alt="part.text" /></a><video v-else-if="part.kind === 'video'" class="media__video" :src="part.url" controls playsinline preload="metadata"></video><span v-else>{{ part.text }}</span></template></pre>
       </template>
     </div>
     <button
@@ -160,6 +215,27 @@ async function copy(code: string, event: Event): Promise<void> {
   color: var(--sa-code-fg, var(--ant-color-text));
   font-family: var(--ant-font-family-code, monospace);
   font-size: var(--ant-font-size-sm);
+}
+
+/* /media/... 产物内嵌：图片自适应宽度，视频同宽，描边/圆角全走 token。 */
+.media {
+  display: inline-block;
+  max-width: 100%;
+  vertical-align: top;
+}
+
+.media__img,
+.media__video {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  border: var(--ant-line-width, 1px) solid var(--sa-border-subtle, var(--ant-color-border-secondary));
+  border-radius: var(--ant-border-radius-lg, var(--ant-border-radius));
+  background: var(--sa-surface-raised, var(--ant-color-bg-container));
+}
+
+.media__video {
+  max-height: 20rem;
 }
 
 /* 代码块：等宽 + 代码底色 + 右上角复制按钮。 */
